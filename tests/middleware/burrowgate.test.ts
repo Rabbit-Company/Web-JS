@@ -329,6 +329,71 @@ describe("BurrowGate Origin Middleware", () => {
 			expect(() => burrowgateOrigin({ secret: SECRET, maxAgeSeconds: Number.NaN })).toThrow(TypeError);
 		});
 	});
+	describe("Origin User", () => {
+		function createUserApp(options: Partial<Parameters<typeof burrowgateOrigin>[0]> = {}) {
+			const app = new Web<{ user?: string }>();
+			app.use(
+				burrowgateOrigin<{ user?: string }>({
+					secret: SECRET,
+					originUser: (ctx) => ctx.get("user"),
+					skip: (ctx) => new URL(ctx.req.url).pathname === "/health",
+					...(options as object),
+				}),
+			);
+			app.use(async (ctx, next) => {
+				const user = ctx.req.headers.get("x-test-user");
+				if (user !== null) ctx.set("user", user);
+				return next();
+			});
+			app.get("/", (ctx) => ctx.json({ ok: true }));
+			app.get("/health", (ctx) => ctx.json({ ok: true }));
+			app.get("/redirect", () => Response.redirect("http://localhost/", 302));
+			return app;
+		}
+
+		it("should sign the user that later middleware stored", async () => {
+			const headers = signedHeaders();
+			const res = await createUserApp().handle(mockRequest("/", "GET", { ...headers, "x-test-user": "ziga" }));
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get("x-burrowgate-origin-user")).toBe("ziga");
+			expect(res.headers.get("x-burrowgate-origin-user-signature")).toBe(hmac(SECRET, `${headers["x-burrowgate-signature"]}\nziga`));
+		});
+
+		it("should not report anonymous requests", async () => {
+			const res = await createUserApp().handle(mockRequest("/", "GET", signedHeaders()));
+
+			expect(res.status).toBe(200);
+			expect(res.headers.has("x-burrowgate-origin-user")).toBe(false);
+			expect(res.headers.has("x-burrowgate-origin-user-signature")).toBe(false);
+		});
+
+		it("should not report skipped or rejected requests", async () => {
+			const app = createUserApp();
+
+			const skipped = await app.handle(mockRequest("/health", "GET", { "x-test-user": "ziga" }));
+			const rejected = await app.handle(mockRequest("/", "GET", { ...signedHeaders({ secret: "attacker-secret" }), "x-test-user": "ziga" }));
+
+			expect(skipped.status).toBe(200);
+			expect(skipped.headers.has("x-burrowgate-origin-user")).toBe(false);
+			expect(rejected.status).toBe(403);
+			expect(rejected.headers.has("x-burrowgate-origin-user")).toBe(false);
+		});
+
+		it("should leave invalid usernames unreported", async () => {
+			const res = await createUserApp().handle(mockRequest("/", "GET", { ...signedHeaders(), "x-test-user": "x".repeat(256) }));
+
+			expect(res.status).toBe(200);
+			expect(res.headers.has("x-burrowgate-origin-user")).toBe(false);
+		});
+
+		it("should report users on responses with immutable headers", async () => {
+			const res = await createUserApp().handle(mockRequest("/redirect", "GET", { ...signedHeaders({ path: "/redirect" }), "x-test-user": "ziga" }));
+
+			expect(res.status).toBe(302);
+			expect(res.headers.get("x-burrowgate-origin-user")).toBe("ziga");
+		});
+	});
 });
 
 const ACTIVE_SESSION: BurrowGateSession = {

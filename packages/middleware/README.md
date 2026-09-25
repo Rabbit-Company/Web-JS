@@ -704,6 +704,24 @@ app.use(
 - `forbiddenMessage`: Error message for rejected requests (default: "Forbidden")
 - `onFailure`: Custom response for rejected requests, receives the failure reason (`"missing-headers"`, `"stale-timestamp"`, `"invalid-signature"`, `"invalid-identity-signature"`)
 - `skip`: Function to conditionally skip verification
+- `originUser`: Function that returns the app's own signed-in username (or null) so BurrowGate's traffic log shows who made each request
+
+#### Reporting Your Users to BurrowGate
+
+Apps with their own accounts can tell BurrowGate who made each request. `originUser` runs after the rest of the chain, so it can read what your authentication middleware stored in the context. The response then carries `X-BurrowGate-Origin-User` and `X-BurrowGate-Origin-User-Signature`, signed with the origin signing secret and bound to that one request. BurrowGate verifies them, shows the name as **Origin user** in its traffic log, and removes both headers before the response reaches the client.
+
+```js
+app.use(
+	burrowgateOrigin({
+		secret: process.env.BURROWGATE_ORIGIN_SECRET,
+		originUser: (ctx) => ctx.get("user")?.username,
+	}),
+);
+
+app.use(myAuthMiddleware); // stores the signed-in user with ctx.set("user", ...)
+```
+
+Usernames must be 1 to 255 characters without control characters. Anonymous, skipped and rejected requests are never reported.
 
 #### Session Assertions
 

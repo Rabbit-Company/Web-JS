@@ -1,10 +1,17 @@
 import type { Context, Middleware } from "@rabbit-company/web";
 // Re-exported for compatibility with earlier releases; prefer importing these from "@rabbit-company/web"
 export type { Context, Middleware, Next } from "@rabbit-company/web";
-import { BURROWGATE_SESSION_ASSERTION_HEADER, BurrowGateClient, verifyOriginRequest } from "@rabbit-company/burrowgate-auth";
+import { BURROWGATE_SESSION_ASSERTION_HEADER, BurrowGateClient, signOriginUser, verifyOriginRequest } from "@rabbit-company/burrowgate-auth";
 import type { BurrowGateClientOptions, BurrowGateSession, OriginVerificationFailureReason, OriginVerifiedRequest } from "@rabbit-company/burrowgate-auth";
 
-export { BURROWGATE_SESSION_ASSERTION_HEADER, BurrowGateClient, BurrowGateError } from "@rabbit-company/burrowgate-auth";
+export {
+	BURROWGATE_ORIGIN_USER_HEADER,
+	BURROWGATE_ORIGIN_USER_SIGNATURE_HEADER,
+	BURROWGATE_SESSION_ASSERTION_HEADER,
+	BurrowGateClient,
+	BurrowGateError,
+	signOriginUser,
+} from "@rabbit-company/burrowgate-auth";
 export type {
 	BurrowGateClientOptions,
 	BurrowGateSession,
@@ -55,6 +62,30 @@ export interface BurrowGateOriginOptions<T extends Record<string, unknown>, B ex
 	 * Function receives the context and returns true to skip the verification.
 	 */
 	skip?: (ctx: Context<T, B>) => boolean | Promise<boolean>;
+
+	/**
+	 * Reports the application's own signed-in user back to BurrowGate, so its traffic log shows who made each request.
+	 * Called after the rest of the chain has run, so it can read what authentication middleware stored in the context.
+	 * Return the username, or null/undefined for an anonymous request.
+	 * The response then carries signed `X-BurrowGate-Origin-User` headers, which BurrowGate verifies and removes before
+	 * the response reaches the client. Ignored for skipped requests.
+	 * Usernames must be 1 to 255 characters without control characters; invalid ones are not reported.
+	 */
+	originUser?: (ctx: Context<T, B>) => string | null | undefined | Promise<string | null | undefined>;
+}
+
+/**
+ * Adds headers to a response, copying it first when its headers are immutable (for example a fetched response).
+ */
+function withHeaders(response: Response, headers: Record<string, string>): Response {
+	try {
+		for (const [name, value] of Object.entries(headers)) response.headers.set(name, value);
+		return response;
+	} catch {
+		const copy = new Response(response.body, response);
+		for (const [name, value] of Object.entries(headers)) copy.headers.set(name, value);
+		return copy;
+	}
 }
 
 /**
@@ -68,6 +99,8 @@ export interface BurrowGateOriginOptions<T extends Record<string, unknown>, B ex
  * by the signature, so `ipExtract` is not needed and downstream middleware like `rateLimit`,
  * `ipRestriction` and `logger` see the real client regardless of network topology.
  * The verified details are stored in the context under `contextKey`.
+ *
+ * With `originUser`, responses also report the application's signed-in user back to BurrowGate.
  *
  * Register it before any middleware that reads the request body: the timestamp is stamped
  * before BurrowGate forwards the body, so verifying after a slow upload can fail spuriously.
@@ -86,12 +119,18 @@ export interface BurrowGateOriginOptions<T extends Record<string, unknown>, B ex
  *   const origin = ctx.get("burrowgateOrigin");
  *   return ctx.json({ ip: ctx.clientIp, country: origin.country, user: origin.authenticatedUser });
  * });
+ *
+ * // Show the application's own users in BurrowGate's traffic log
+ * app.use(burrowgateOrigin({
+ *   secret: process.env.BURROWGATE_ORIGIN_SECRET!,
+ *   originUser: (ctx) => ctx.get("user")?.username,
+ * }));
  * ```
  */
 export function burrowgateOrigin<T extends Record<string, unknown> = Record<string, unknown>, B extends Record<string, unknown> = Record<string, unknown>>(
 	options: BurrowGateOriginOptions<T, B>,
 ): Middleware<T, B> {
-	const { secret, maxAgeSeconds = 60, contextKey = "burrowgateOrigin" as keyof T, forbiddenMessage = "Forbidden", onFailure, skip } = options;
+	const { secret, maxAgeSeconds = 60, contextKey = "burrowgateOrigin" as keyof T, forbiddenMessage = "Forbidden", onFailure, skip, originUser } = options;
 
 	// Fail at startup instead of on every request
 	if (typeof secret !== "string" || !secret.trim()) {
@@ -117,7 +156,21 @@ export function burrowgateOrigin<T extends Record<string, unknown> = Record<stri
 		ctx.clientIp = result.clientIp;
 		ctx.set(contextKey, result as T[keyof T]);
 
-		return next();
+		const response = await next();
+		if (!originUser || !response) return response;
+
+		const username = await originUser(ctx);
+		if (!username) return response;
+
+		let headers: Record<string, string> | null;
+		try {
+			headers = await signOriginUser(ctx.req, secret, username);
+		} catch {
+			// Invalid username, leave the response unreported
+			return response;
+		}
+
+		return headers ? withHeaders(response, headers) : response;
 	};
 }
 
