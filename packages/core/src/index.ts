@@ -11,6 +11,7 @@ import type {
 	Next,
 	NodeServerInstance,
 	Route,
+	RouteMatch,
 	Server,
 	WebSocketData,
 } from "./types.ts";
@@ -53,6 +54,10 @@ class TrieNode<T extends Record<string, unknown> = Record<string, unknown>, B ex
 	method?: Method;
 	/** Unique identifier for tracking this route for removal */
 	routeId?: string;
+	/** Registered path pattern of the route ending at this node (e.g., "/users/:id") */
+	path?: string;
+	/** Parameter names of the route ending at this node, in path order */
+	paramNames?: string[];
 
 	/**
 	 * Creates a new TrieNode
@@ -98,7 +103,7 @@ const EMPTY_SEARCH_PARAMS = new URLSearchParams();
  *   if (!ctx.get('user')?.isAdmin) {
  *     return ctx.json({ error: 'Unauthorized' }, 401);
  *   }
- *   await next();
+ *   return next();
  * });
  * ```
  */
@@ -116,7 +121,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	/** Cache for compiled route matchers */
 	private matcherCache = new Map<string, (urlSegments: string[]) => MatchResult>();
 	/** Cache for frequently matched routes */
-	private routeMatchCache = new Map<string, { handlers?: Middleware<T, B>[]; params: Record<string, string> } | null>();
+	private routeMatchCache = new Map<string, RouteMatch<T, B> | null>();
 	/** Counter for generating unique IDs */
 	private idCounter = 0;
 	/** WebSocket handler configuration for Bun runtime */
@@ -190,6 +195,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	private addRouteToTrie(method: Method, path: string, handlers: Middleware<T, B>[], routeId: string) {
 		const segments = this.getPathSegments(path);
 		let node = this.roots[method];
+		const paramNames: string[] = [];
 
 		for (const segment of segments) {
 			if (segment === "*") {
@@ -200,6 +206,8 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 				break;
 			} else if (segment.startsWith(":")) {
 				const paramName = segment.slice(1);
+				// Routes sharing this node may name the parameter differently, so names are kept per route
+				paramNames.push(paramName);
 				if (!node.paramChild) {
 					node.paramChild = {
 						node: new TrieNode(segment),
@@ -218,6 +226,8 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		node.handlers = handlers;
 		node.method = method;
 		node.routeId = routeId;
+		node.path = path;
+		node.paramNames = paramNames;
 	}
 
 	/** Error handler function for handling uncaught errors */
@@ -413,20 +423,20 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	 * // Global middleware
 	 * app.use(async (ctx, next) => {
 	 *   console.log(`${ctx.req.method} ${ctx.req.url}`);
-	 *   await next();
+	 *   return next();
 	 * });
 	 *
 	 * // Path-specific middleware: '/api/*' covers /api and every route below it,
 	 * // while '/api' alone would only match /api itself
 	 * app.use('/api/*', async (ctx, next) => {
 	 *   ctx.set('apiVersion', '1.0');
-	 *   await next();
+	 *   return next();
 	 * });
 	 *
 	 * // Method and path-specific middleware (only POST /users)
 	 * app.use('POST', '/users', async (ctx, next) => {
 	 *   // Validate request body
-	 *   await next();
+	 *   return next();
 	 * });
 	 * ```
 	 */
@@ -509,13 +519,13 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	 * // Global middleware
 	 * const globalId = app.addMiddleware(async (ctx, next) => {
 	 *   console.log(`${ctx.req.method} ${ctx.req.url}`);
-	 *   await next();
+	 *   return next();
 	 * });
 	 *
 	 * // Path-specific middleware for /api and every route below it
 	 * const pathId = app.addMiddleware('/api/*', async (ctx, next) => {
 	 *   ctx.set('apiVersion', '1.0');
-	 *   await next();
+	 *   return next();
 	 * });
 	 *
 	 * // Remove middleware later
@@ -767,7 +777,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	 * }
 	 * ```
 	 */
-	match(method: Method, path: string): { handlers?: Middleware<T, B>[]; params: Record<string, string> } | null {
+	match(method: Method, path: string): RouteMatch<T, B> | null {
 		// Check route match cache first
 		const cacheKey = `${method}:${path}`;
 		const cached = this.routeMatchCache.get(cacheKey);
@@ -783,9 +793,9 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		if (segments.length === 0) {
 			// Root path "/", also covered by a "/*" route (like "/*" middleware)
 			const result = root.handlers
-				? { handlers: root.handlers, params: EMPTY_PARAMS }
+				? { handlers: root.handlers, params: EMPTY_PARAMS, route: root.path }
 				: root.wildcardChild?.handlers
-					? { handlers: root.wildcardChild.handlers, params: { "*": "" } }
+					? { handlers: root.wildcardChild.handlers, params: { "*": "" }, route: root.wildcardChild.path }
 					: null;
 			if (this.routeMatchCache.size < 500) {
 				this.routeMatchCache.set(cacheKey, result);
@@ -793,7 +803,8 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			return result;
 		}
 
-		const params: Record<string, string> = {};
+		const values: string[] = [];
+		let wildcard: string | undefined;
 		let node = root;
 		let i = 0;
 
@@ -810,7 +821,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 
 			// Try param child
 			if (node.paramChild) {
-				params[node.paramChild.name] = decodeURIComponent(segment!);
+				values.push(decodeURIComponent(segment!));
 				node = node.paramChild.node;
 				i++;
 				continue;
@@ -818,7 +829,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 
 			// Try wildcard child
 			if (node.wildcardChild) {
-				params["*"] = segments.slice(i).join("/");
+				wildcard = segments.slice(i).join("/");
 				node = node.wildcardChild;
 				break;
 			}
@@ -832,7 +843,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		// Check if we've consumed all segments or hit a wildcard
 		if (i === segments.length || node.segment === "*") {
 			if (node.handlers) {
-				const result = Object.keys(params).length === 0 ? { handlers: node.handlers, params: EMPTY_PARAMS } : { handlers: node.handlers, params };
+				const result = { handlers: node.handlers, params: this.buildParams(node, values, wildcard), route: node.path };
 
 				if (this.routeMatchCache.size < 500) {
 					this.routeMatchCache.set(cacheKey, result);
@@ -842,8 +853,8 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 
 			// A trailing wildcard also matches nothing after it ("/admin/*" covers "/admin"), like middleware paths
 			if (i === segments.length && node.wildcardChild?.handlers) {
-				params["*"] = "";
-				const result = { handlers: node.wildcardChild.handlers, params };
+				const target = node.wildcardChild;
+				const result = { handlers: target.handlers, params: this.buildParams(target, values, ""), route: target.path };
 
 				if (this.routeMatchCache.size < 500) {
 					this.routeMatchCache.set(cacheKey, result);
@@ -856,6 +867,22 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			this.routeMatchCache.set(cacheKey, null);
 		}
 		return null;
+	}
+
+	/**
+	 * Names the captured parameter values with the parameter names of the matched route.
+	 * @private
+	 */
+	private buildParams(node: TrieNode<T, B>, values: string[], wildcard: string | undefined): Record<string, string> {
+		if (values.length === 0 && wildcard === undefined) return EMPTY_PARAMS;
+
+		const params: Record<string, string> = {};
+		const names = node.paramNames ?? [];
+		for (let i = 0; i < values.length; i++) {
+			params[names[i]!] = values[i]!;
+		}
+		if (wildcard !== undefined) params["*"] = wildcard;
+		return params;
 	}
 
 	/**
@@ -1187,6 +1214,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		parsedUrl: { pathname: string; searchParams?: URLSearchParams },
 		clientIp?: string,
 		env?: B,
+		route?: string,
 	): Context<T, B> {
 		// Initialize response headers storage
 		const responseHeaders = new Headers();
@@ -1197,6 +1225,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		const ctx: Context<T, B> = {
 			req,
 			params,
+			route,
 			state,
 			env: {} as B,
 			clientIp,
@@ -1319,14 +1348,14 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 
 			// Ultra-fast path: no middlewares, no parameters, single handler
 			if (this.middlewares.length === 0 && matched.params === EMPTY_PARAMS && matched.handlers?.length === 1) {
-				const ctx = this.createContext(req, EMPTY_PARAMS, parsedUrl);
+				const ctx = this.createContext(req, EMPTY_PARAMS, parsedUrl, undefined, undefined, matched.route);
 				const result = await matched.handlers[0](ctx, async () => {});
 				return result instanceof Response ? result : new Response("No response returned by handler", { status: 500 });
 			}
 
 			// Fast path: no middlewares, might have parameters
 			if (this.middlewares.length === 0) {
-				const ctx = this.createContext(req, matched.params, parsedUrl);
+				const ctx = this.createContext(req, matched.params, parsedUrl, undefined, undefined, matched.route);
 
 				// Optimized handler execution without allocation
 				const handlers = matched.handlers;
@@ -1378,7 +1407,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			}
 
 			// Create context once
-			const ctx = this.createContext(req, finalParams, parsedUrl);
+			const ctx = this.createContext(req, finalParams, parsedUrl, undefined, undefined, matched.route);
 
 			// Execute middleware and handlers
 			const handlers = matched.handlers;
@@ -1493,14 +1522,14 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 
 			// Ultra-fast path: no middlewares, no parameters, single handler
 			if (this.middlewares.length === 0 && matched.params === EMPTY_PARAMS && matched.handlers?.length === 1) {
-				const ctx = this.createContext(req, EMPTY_PARAMS, parsedUrl, clientIp, env);
+				const ctx = this.createContext(req, EMPTY_PARAMS, parsedUrl, clientIp, env, matched.route);
 				const result = await matched.handlers[0](ctx, async () => {});
 				return result instanceof Response ? result : new Response("No response returned by handler", { status: 500 });
 			}
 
 			// Fast path: no middlewares, might have parameters
 			if (this.middlewares.length === 0) {
-				const ctx = this.createContext(req, matched.params, parsedUrl, clientIp, env);
+				const ctx = this.createContext(req, matched.params, parsedUrl, clientIp, env, matched.route);
 
 				// Optimized handler execution without allocation
 				const handlers = matched.handlers;
@@ -1552,7 +1581,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			}
 
 			// Create context once
-			const ctx = this.createContext(req, finalParams, parsedUrl, clientIp, env);
+			const ctx = this.createContext(req, finalParams, parsedUrl, clientIp, env, matched.route);
 
 			// Execute middleware and handlers
 			const handlers = matched.handlers;
@@ -1664,7 +1693,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		const matched = this.match(method, path);
 		const params = matched?.params || {};
 
-		const ctx = this.createContext(req, params, parsedUrl, directIp);
+		const ctx = this.createContext(req, params, parsedUrl, directIp, undefined, matched?.route);
 
 		// Middleware that apply to this path, in registration order
 		const chain: Middleware<T, B>[] = [];

@@ -18,12 +18,12 @@ app.use(
 		validate(token, ctx) {
 			return token === "validToken";
 		},
-	})
+	}),
 );
 
 app.use(async (ctx, next) => {
 	ctx.set("userId", ctx.clientIp || "unknown");
-	await next();
+	return next();
 });
 
 app.get("/", (ctx) => {

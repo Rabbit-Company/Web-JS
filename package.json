@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/web-monorepo",
-	"version": "0.20.0",
+	"version": "0.21.0",
 	"description": "High-performance web framework monorepo",
 	"private": true,
 	"type": "module",
@@ -48,10 +48,10 @@
 		"monorepo"
 	],
 	"devDependencies": {
-		"@types/bun": "^1.4.2",
-		"@types/node": "^26.5.1",
+		"@types/bun": "^1.4.4",
+		"@types/node": "^26.6.6",
 		"elysia": "^1.4.30",
-		"hono": "^4.13.7",
+		"hono": "^4.13.14",
 		"typescript": "^7.0.2"
 	},
 	"dependencies": {

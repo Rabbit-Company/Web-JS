@@ -43,7 +43,7 @@ const app = new Web<{ user?: { id: string } }>();
 // Middleware
 app.use(async (ctx, next) => {
 	console.log(`${ctx.req.method} ${ctx.req.url}`);
-	await next();
+	return next();
 });
 
 // Routes
@@ -257,12 +257,15 @@ app.clear();
 
 ### 🧩 Middleware ([`@rabbit-company/web-middleware`](https://www.npmjs.com/package/@rabbit-company/web-middleware))
 
+Always return the result of `next()` (or the response you built from it). A middleware that only does `await next()` hands `undefined` to every middleware registered before it, so they cannot read or change the response.
+
 ```js
 // Global middleware (chainable)
 app.use(async (ctx, next) => {
 	console.log("Request started");
-	await next();
+	const response = await next();
 	console.log("Request completed");
+	return response;
 });
 
 // Path-specific middleware (chainable)
@@ -273,12 +276,12 @@ app
 // Middleware with removal capability
 const authId = app.addMiddleware("/admin/*", async (ctx, next) => {
 	// Authentication logic
-	await next();
+	return next();
 });
 
 const loggingId = app.addMiddleware(async (ctx, next) => {
 	console.log(`${ctx.req.method} ${ctx.req.url}`);
-	await next();
+	return next();
 });
 
 // Remove middleware
@@ -334,6 +337,7 @@ hotReload("/api/users", newUserHandler);
 // Request info
 ctx.req; // Original Request object
 ctx.params; // Route parameters
+ctx.route; // Matched route pattern, e.g. "/users/:id" (undefined in onNotFound)
 ctx.query(); // URL query params
 
 // State management

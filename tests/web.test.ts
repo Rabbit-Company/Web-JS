@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { connect } from "node:net";
 import { Web } from "../packages/core/src";
-import type { ServerWebSocket } from "bun";
+import type { BunServerWebSocket } from "../packages/core/src";
 
 function mockRequest(path: string, method = "GET", headers: Record<string, string> = {}) {
 	return new Request(`http://localhost${path}`, {
@@ -117,6 +117,76 @@ describe("Web Framework", () => {
 			const res = await app.handle(mockRequest("/assets/images/logo.png"));
 			expect(res.status).toBe(200);
 			expect(await res.text()).toBe("Path: images/logo.png");
+		});
+
+		it("should use each route's own parameter names when routes share a path position", async () => {
+			const app = new Web();
+			app.get("/users/:id", (c) => c.json(c.params));
+			app.get("/users/:userId/posts", (c) => c.json(c.params));
+			app.get("/users/:userId/posts/:postId", (c) => c.json(c.params));
+
+			expect(await (await app.handle(mockRequest("/users/7"))).json()).toEqual({ id: "7" });
+			expect(await (await app.handle(mockRequest("/users/7/posts"))).json()).toEqual({ userId: "7" });
+			expect(await (await app.handle(mockRequest("/users/7/posts/9"))).json()).toEqual({ userId: "7", postId: "9" });
+		});
+
+		it("should keep parameter names after a route is removed", async () => {
+			const app = new Web();
+			const id = app.addRoute("GET", "/users/:id", (c) => c.json(c.params));
+			app.get("/users/:userId/posts", (c) => c.json(c.params));
+			app.removeRoute(id);
+
+			expect(await (await app.handle(mockRequest("/users/7/posts"))).json()).toEqual({ userId: "7" });
+		});
+	});
+
+	describe("Matched Route", () => {
+		it("should expose the registered route pattern on the context", async () => {
+			const app = new Web();
+			app.get("/users/:id", (c) => c.text(c.route ?? "none"));
+			app.get("/assets/*", (c) => c.text(c.route ?? "none"));
+			app.get("/", (c) => c.text(c.route ?? "none"));
+
+			expect(await (await app.handle(mockRequest("/users/42"))).text()).toBe("/users/:id");
+			expect(await (await app.handle(mockRequest("/assets/images/logo.png"))).text()).toBe("/assets/*");
+			expect(await (await app.handle(mockRequest("/"))).text()).toBe("/");
+		});
+
+		it("should expose the route pattern to middleware", async () => {
+			const app = new Web();
+			const seen: (string | undefined)[] = [];
+			app.use(async (c, next) => {
+				seen.push(c.route);
+				return next();
+			});
+			app.get("/projects/:project/invoices/:invoice", (c) => c.text("ok"));
+
+			await app.handle(mockRequest("/projects/abc/invoices/12"));
+			expect(seen).toEqual(["/projects/:project/invoices/:invoice"]);
+		});
+
+		it("should include the prefix of mounted routes", async () => {
+			const app = new Web();
+			app.scope("/api/v1", (api) => {
+				api.get("/users/:id", (c) => c.text(c.route ?? "none"));
+			});
+
+			expect(await (await app.handle(mockRequest("/api/v1/users/5"))).text()).toBe("/api/v1/users/:id");
+		});
+
+		it("should report the route from match()", () => {
+			const app = new Web();
+			app.get("/users/:id", (c) => c.text("ok"));
+
+			expect(app.match("GET", "/users/1")?.route).toBe("/users/:id");
+			expect(app.match("GET", "/missing")).toBeNull();
+		});
+
+		it("should leave the route undefined in the not found handler", async () => {
+			const app = new Web();
+			app.onNotFound((c) => c.text(c.route ?? "none", 404));
+
+			expect(await (await app.handle(mockRequest("/missing"))).text()).toBe("none");
 		});
 	});
 
@@ -1929,7 +1999,7 @@ describe("WebSocket Support", () => {
 		it("should support WebSocket broadcasting from HTTP routes", async () => {
 			const app = new Web();
 
-			const connectedClients: Set<ServerWebSocket> = new Set();
+			const connectedClients: Set<BunServerWebSocket<any>> = new Set();
 			app.websocket({
 				open(ws) {
 					connectedClients.add(ws);
@@ -2213,7 +2283,7 @@ describe("WebSocket Support", () => {
 		it("should handle WebSocket routes with parameters", async () => {
 			const app = new Web();
 
-			const roomConnections = new Map<string, Set<ServerWebSocket>>();
+			const roomConnections = new Map<string, Set<BunServerWebSocket<any>>>();
 
 			app.websocket({
 				open(ws) {

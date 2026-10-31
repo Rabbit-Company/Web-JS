@@ -70,7 +70,7 @@ app.websocket({
 							message: data.message,
 							user: (ws as any).user?.name || "Anonymous",
 							timestamp: new Date().toISOString(),
-						})
+						}),
 					);
 					break;
 
@@ -82,7 +82,7 @@ app.websocket({
 							type: "joined-room",
 							roomId: data.roomId,
 							message: `Joined room ${data.roomId}`,
-						})
+						}),
 					);
 					break;
 
@@ -92,7 +92,7 @@ app.websocket({
 						JSON.stringify({
 							type: "pong",
 							timestamp: Date.now(),
-						})
+						}),
 					);
 					break;
 
@@ -103,7 +103,7 @@ app.websocket({
 							type: "echo",
 							message: data.message,
 							receivedAt: new Date().toISOString(),
-						})
+						}),
 					);
 			}
 		} catch (error) {
@@ -112,7 +112,7 @@ app.websocket({
 				JSON.stringify({
 					type: "error",
 					message: "Invalid JSON message",
-				})
+				}),
 			);
 		}
 	},
@@ -141,7 +141,7 @@ app.websocket({
 			JSON.stringify({
 				type: "error",
 				message: "An error occurred",
-			})
+			}),
 		);
 	},
 
@@ -160,7 +160,7 @@ app.use(
 		credentials: true,
 		allowMethods: ["GET", "POST", "PUT", "DELETE", "PATCH"],
 		allowHeaders: ["Content-Type", "Authorization"],
-	})
+	}),
 );
 
 // Configure logger
@@ -168,7 +168,7 @@ app.use(
 	logger({
 		preset: "standard",
 		logResponses: false,
-	})
+	}),
 );
 
 // Global request tracking middleware
@@ -183,7 +183,7 @@ app.use(async (ctx, next) => {
 	ctx.header("X-Powered-By", "Web Framework by Rabbit Company");
 
 	try {
-		await next();
+		return await next();
 	} catch (error) {
 		// Middleware can catch errors too
 		console.error(`✗ [${ctx.state.reqUUID}] Error:`, error);
@@ -207,7 +207,7 @@ app.use(
 			const url = new URL(ctx.req.url);
 			return url.pathname === "/api/health";
 		},
-	})
+	}),
 );
 
 // ===== WEBSOCKET ROUTES =====
@@ -316,7 +316,7 @@ protectedApi.use(
 		windowMs: 15 * 60 * 1000, // 15 minutes
 		max: 10, // limit each IP to 10 requests per 15 minutes
 		message: "Too many authentication attempts",
-	})
+	}),
 );
 
 // Bearer token authentication middleware
@@ -341,7 +341,7 @@ protectedApi.use(
 
 			return false;
 		},
-	})
+	}),
 );
 
 // Protected endpoints
@@ -451,7 +451,7 @@ api.use(
 		max: 60, // 60 requests per minute for API
 		message: "API rate limit exceeded",
 		headers: true,
-	})
+	}),
 );
 
 // User endpoints
@@ -658,7 +658,7 @@ admin.use(
 		},
 		realm: "Admin Area",
 		contextKey: "user", // This will store auth info in ctx.state.user
-	})
+	}),
 );
 
 // Additional admin-only check
@@ -666,7 +666,7 @@ admin.use(async (ctx, next) => {
 	if (ctx.state.user?.role !== "admin") {
 		return ctx.json({ error: "Admin access required" }, 403);
 	}
-	await next();
+	return next();
 });
 
 // Admin dashboard
@@ -726,7 +726,7 @@ app.onNotFound((ctx) => {
 				path: url.pathname,
 				method: ctx.req.method,
 			},
-			404
+			404,
 		);
 	}
 
@@ -751,7 +751,7 @@ app.onNotFound((ctx) => {
 		</body>
 		</html>
 	`,
-		404
+		404,
 	);
 });
 
@@ -769,7 +769,7 @@ app.onError((err, ctx) => {
 			timestamp: new Date().toISOString(),
 			...(isDev && { stack: err.stack }),
 		},
-		500
+		500,
 	);
 });
 

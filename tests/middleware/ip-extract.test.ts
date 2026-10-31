@@ -801,6 +801,24 @@ describe("IP Extract Middleware", () => {
 				server.stop();
 			}
 		});
+
+		test("should pass the response back to earlier middleware", async () => {
+			let seenStatus: number | undefined;
+
+			app.use(async (_ctx, next) => {
+				const response = await next();
+				seenStatus = response?.status;
+				return response;
+			});
+
+			app.use(ipExtract("direct"));
+			app.get("/", (ctx) => ctx.text("created", 201));
+
+			const response = await app.handle(new Request("http://localhost/"));
+
+			expect(response.status).toBe(201);
+			expect(seenStatus).toBe(201);
+		});
 	});
 });
 

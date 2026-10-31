@@ -17,7 +17,7 @@
  *
  *   const user = await verifyToken(token);
  *   ctx.set('user', user);
- *   await next(); // Continue to next middleware/handler
+ *   return next(); // Continue to next middleware/handler and pass its response back
  * };
  * ```
  */
@@ -38,10 +38,11 @@ export type Middleware<T extends Record<string, unknown> = Record<string, unknow
  *   console.log(`${ctx.req.method} ${ctx.req.url} - Started`);
  *   const startTime = Date.now();
  *
- *   await next(); // Call next middleware
+ *   const response = await next(); // Call next middleware
  *
  *   const duration = Date.now() - startTime;
  *   console.log(`${ctx.req.method} ${ctx.req.url} - Completed in ${duration}ms`);
+ *   return response; // Always return the response so earlier middleware receives it
  * };
  * ```
  */
@@ -100,6 +101,24 @@ export type MatchResult = {
 };
 
 /**
+ * Route found by `app.match()` for a method and path.
+ *
+ * @example
+ * ```typescript
+ * const match = app.match('GET', '/users/123');
+ * // { handlers: [...], params: { id: '123' }, route: '/users/:id' }
+ * ```
+ */
+export type RouteMatch<T extends Record<string, unknown> = Record<string, unknown>, B extends Record<string, unknown> = Record<string, unknown>> = {
+	/** Handlers of the matched route */
+	handlers?: Middleware<T, B>[];
+	/** URL parameters extracted from the path */
+	params: Record<string, string>;
+	/** Path pattern the route was registered with (e.g., '/users/:id') */
+	route?: string;
+};
+
+/**
  * Internal representation of middleware with matching logic.
  * Used to determine which middleware should run for a given request.
  *
@@ -155,6 +174,12 @@ export interface Context<T extends Record<string, unknown> = Record<string, unkn
 	res?: Response;
 	/** Object containing URL parameters extracted from the route path */
 	params: Record<string, string>;
+	/**
+	 * Path pattern of the matched route as it was registered (e.g., '/users/:id'), including any `route()` or `scope()` prefix.
+	 * Useful for grouping metrics, logs or rate limits by route without the unbounded values of the real path.
+	 * Undefined in the not found and error handlers.
+	 */
+	route?: string;
 	/** Application state object for sharing data between middleware */
 	state: T;
 	/** Only present in Cloudflare Workers */
@@ -679,6 +704,12 @@ export interface BunServerWebSocket<T = undefined> {
 	data: T;
 	/** Number of bytes queued but not yet sent */
 	getBufferedAmount(): number;
+	/** Stop reading from the socket so the client sees backpressure, returns false if there is no socket to pause */
+	pause(): boolean;
+	/** Start reading from the socket again after `pause()`, returns false if there is no socket to resume */
+	resume(): boolean;
+	/** Whether reading is currently paused via `pause()` */
+	readonly isPaused: boolean;
 }
 
 /**

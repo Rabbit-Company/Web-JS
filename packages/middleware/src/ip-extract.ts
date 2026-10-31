@@ -193,8 +193,8 @@ export function ipExtract<T extends Record<string, unknown> = Record<string, unk
 			}
 		}
 
-		// Continue to next middleware
-		await next();
+		// Continue to next middleware and pass its response back up the chain
+		return next();
 	};
 }
 
