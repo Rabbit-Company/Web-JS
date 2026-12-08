@@ -1070,14 +1070,16 @@ if (process.env.NODE_ENV === "development") {
 - `trustProxy`: Enable proxy header parsing (default: false)
 - `trustedProxies`: List of trusted proxy IPs/CIDR ranges
 - `trustedHeaders`: Headers to check in order (default: ["x-forwarded-for", "x-real-ip"])
-- `maxProxyChain`: Maximum proxy chain length to prevent attacks (default: 5)
+- `maxProxyChain`: Maximum number of X-Forwarded-For entries read from the right (default: 5)
+- `skipForwardedFor`: Rightmost X-Forwarded-For entries to pass over first, for proxies that append their own address after the client's (default: 0, `gcp` preset: 1)
 - `cloudProvider`: Auto-configure for cloud provider ("aws", "cloudflare", "gcp", "azure", "vercel")
 - `logWarnings`: Log suspicious activity (default: false)
 
 #### Security Features:
 
 - **IP Spoofing Prevention**: Only trusts headers from configured proxies
-- **Chain Length Limits**: Prevents long X-Forwarded-For chains
+- **Right-to-Left X-Forwarded-For**: Proxies append the address they saw, so the header is read from the right. Trusted proxies are skipped and the first other address is the client. Anything a client writes at the start of the header is never used. Without `trustedProxies`, the rightmost entry is used
+- **Chain Length Limits**: Reads at most `maxProxyChain` entries, and stops at the first entry that is not an IP address
 - **CIDR Support**: Configure trusted proxy ranges (e.g., "10.0.0.0/8")
 - **Cloud Provider Detection**: Pre-configured secure settings for major providers
 - **IPv4/IPv6 Support**: Full support for both protocols
@@ -1085,7 +1087,8 @@ if (process.env.NODE_ENV === "development") {
 #### Important Notes:
 
 - Always use HTTPS in production to prevent header injection
-- Configure `trustedProxies` to match your infrastructure
+- Configure `trustedProxies` to match your infrastructure. With more than one proxy in front of the app, list all of them, or the address of the inner proxy is used instead of the client
+- Single address headers such as `x-real-ip` and `cf-connecting-ip` are taken as they are, so only list them in `trustedHeaders` when your proxy overwrites them
 - The `development` preset is insecure - only for local testing
 - Test your configuration with tools like `curl -H "X-Forwarded-For: fake"`
 - Consider using cloud provider presets for automatic secure configuration

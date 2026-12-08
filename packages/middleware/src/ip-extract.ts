@@ -34,11 +34,19 @@ export interface IpExtractionConfig {
 	trustedHeaders?: string[];
 
 	/**
-	 * Maximum number of proxies to trust in X-Forwarded-For chain.
-	 * Prevents clients from injecting long chains.
+	 * Maximum number of X-Forwarded-For entries to read, counted from the right.
+	 * Proxies append the address they saw, so only the rightmost entries come from your infrastructure.
+	 * Entries further left are whatever the client sent and are never used.
 	 * @default 5
 	 */
 	maxProxyChain?: number;
+
+	/**
+	 * Number of rightmost X-Forwarded-For entries to pass over before looking for the client.
+	 * For proxies that append their own address after the client's, such as Google Cloud load balancers.
+	 * @default 0
+	 */
+	skipForwardedFor?: number;
 
 	/**
 	 * Cloud provider mode for automatic secure configuration
@@ -67,7 +75,7 @@ const CLOUD_CONFIGS: Record<string, CloudProviderConfig> = {
 		trustProxy: true,
 		trustedHeaders: ["x-forwarded-for"],
 		maxProxyChain: 2,
-		// AWS ALB/ELB adds the real client IP as the first entry
+		// AWS ALB/ELB appends the address it saw, so the client is the rightmost entry it did not add itself
 	},
 	cloudflare: {
 		trustProxy: true,
@@ -103,14 +111,17 @@ const CLOUD_CONFIGS: Record<string, CloudProviderConfig> = {
 	},
 	gcp: {
 		trustProxy: true,
-		trustedHeaders: ["x-forwarded-for", "x-cloud-trace-context"],
-		maxProxyChain: 2,
-		// GCP Load Balancer IPs
-		trustedProxies: ["35.191.0.0/16", "130.211.0.0/22"],
+		trustedHeaders: ["x-forwarded-for"],
+		// The load balancer appends "CLIENT_IP, LOAD_BALANCER_IP", so the last entry is its own address
+		skipForwardedFor: 1,
+		maxProxyChain: 3,
+		// Google Front End proxy ranges, see https://cloud.google.com/load-balancing/docs/firewall-rules
+		trustedProxies: ["35.191.0.0/16", "130.211.0.0/22", "2600:2d00:1:1::/64"],
 	},
 	azure: {
 		trustProxy: true,
-		trustedHeaders: ["x-forwarded-for", "x-original-forwarded-for", "x-azure-clientip"],
+		// Application Gateway appends "IP:port". Other headers are not set by it, so a client could send them
+		trustedHeaders: ["x-forwarded-for"],
 		maxProxyChain: 2,
 	},
 	vercel: {
@@ -169,6 +180,7 @@ export function ipExtract<T extends Record<string, unknown> = Record<string, unk
 		trustedProxies: [],
 		trustedHeaders: ["x-forwarded-for", "x-real-ip"],
 		maxProxyChain: 5,
+		skipForwardedFor: 0,
 		cloudProvider: "custom",
 		logWarnings: false,
 		...resolvedConfig,
@@ -261,8 +273,8 @@ function secureExtractClientIp<T extends Record<string, unknown>, B extends Reco
 
 		// Special handling for X-Forwarded-For
 		if (headerName.toLowerCase() === "x-forwarded-for") {
-			const ip = parseXForwardedFor(headerValue, config.maxProxyChain, config.logWarnings);
-			if (ip) return normalizeIp(ip);
+			const ip = parseXForwardedFor(headerValue, config.trustedProxies, config.maxProxyChain, config.skipForwardedFor, config.logWarnings);
+			if (ip) return ip;
 		} else {
 			// Single IP headers
 			const ip = headerValue.trim();
@@ -277,42 +289,40 @@ function secureExtractClientIp<T extends Record<string, unknown>, B extends Reco
 /**
  * Parse X-Forwarded-For header securely
  *
- * Extracts the client IP from an X-Forwarded-For header chain,
- * with protection against overly long chains.
+ * Every proxy appends the address it received the request from, and the client can put anything in front.
+ * So the header is read from the right: entries that are trusted proxies are skipped, and the first one that
+ * is not is the client. Without `trustedProxies`, that is the rightmost entry, the one the proxy in front of
+ * the app added. Only the last `maxChain` entries are read. If they are all trusted proxies, or one of them is
+ * not an IP address, nothing is returned and the direct connection IP is used instead. `skip` entries at the
+ * right end are passed over first, for proxies that append their own address after the client's.
  *
  * @internal
  * @param {string} value - X-Forwarded-For header value
- * @param {number} maxChain - Maximum chain length to accept
+ * @param {string[]} trustedProxies - Trusted proxy IPs and CIDR ranges
+ * @param {number} maxChain - Maximum number of entries to read from the right
+ * @param {number} skip - Number of rightmost entries to pass over first
  * @param {boolean} logWarnings - Whether to log warnings
- * @returns {string | undefined} Extracted IP or undefined
+ * @returns {string | undefined} The client IP, normalized, or undefined
  */
-function parseXForwardedFor(value: string, maxChain: number, logWarnings: boolean): string | undefined {
+function parseXForwardedFor(value: string, trustedProxies: string[], maxChain: number, skip: number, logWarnings: boolean): string | undefined {
 	const ips = value
 		.split(",")
 		.map((ip) => ip.trim())
 		.filter(Boolean);
 
-	// Prevent overly long chains (potential attack)
-	if (ips.length > maxChain) {
-		if (logWarnings) {
-			console.warn(`[ipExtract] X-Forwarded-For chain too long: ${ips.length} > ${maxChain}`);
+	const limit = Math.max(1, maxChain);
+	for (let index = ips.length - 1 - Math.max(0, skip); index >= 0 && ips.length - index <= limit; index--) {
+		const ip = normalizeIp(ips[index]!);
+		if (!isValidIp(ip)) {
+			if (logWarnings) console.warn(`[ipExtract] Invalid X-Forwarded-For entry: ${ips[index]}`);
+			return undefined;
 		}
-		// Still try to get the first IP
-		const firstIp = ips[0];
-		if (isValidIp(firstIp)) {
-			return firstIp;
-		}
-		return undefined;
+		if (trustedProxies.length === 0 || !isIpTrusted(ip, trustedProxies)) return ip;
 	}
 
-	// The first IP should be the original client
-	// (assuming proxies are configured correctly)
-	for (const ip of ips) {
-		if (isValidIp(ip)) {
-			return ip;
-		}
+	if (logWarnings && ips.length > 0) {
+		console.warn(`[ipExtract] No client IP among the last ${limit} X-Forwarded-For entries`);
 	}
-
 	return undefined;
 }
 

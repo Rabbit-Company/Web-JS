@@ -89,10 +89,11 @@ describe("IP Extract Middleware", () => {
 			}
 		});
 
-		test("should handle multiple IPs in x-forwarded-for", async () => {
+		test("should read x-forwarded-for from the right, skipping trusted proxies", async () => {
 			app.use(
 				ipExtract({
 					trustProxy: true,
+					trustedProxies: ["127.0.0.0/8", "::1", "10.0.0.0/8", "172.16.0.0/12"],
 					trustedHeaders: ["x-forwarded-for"],
 				}),
 			);
@@ -111,17 +112,129 @@ describe("IP Extract Middleware", () => {
 				});
 
 				const data = await response.json();
-				// Should return the first IP (original client)
+				// Both proxies are trusted, so the entry before them is the client
 				expect(data.ip).toBe("1.2.3.4");
 			} finally {
 				server.stop();
 			}
 		});
 
-		test("should respect maxProxyChain limit", async () => {
+		test("should ignore addresses a client puts in front of x-forwarded-for", async () => {
 			app.use(
 				ipExtract({
 					trustProxy: true,
+					trustedProxies: ["127.0.0.0/8", "::1"],
+					trustedHeaders: ["x-forwarded-for"],
+				}),
+			);
+			app.get("/", (ctx) => ctx.json({ ip: ctx.clientIp }));
+
+			const server = Bun.serve({
+				port: 0,
+				fetch: app.handleBun,
+			});
+
+			try {
+				const response = await fetch(`http://localhost:${server.port}/`, {
+					headers: {
+						// The client sent "6.6.6.6" and the proxy appended the address it saw
+						"x-forwarded-for": "6.6.6.6, 203.0.113.7",
+					},
+				});
+
+				const data = await response.json();
+				expect(data.ip).toBe("203.0.113.7");
+			} finally {
+				server.stop();
+			}
+		});
+
+		test("should use the rightmost entry when no trusted proxies are listed", async () => {
+			app.use(
+				ipExtract({
+					trustProxy: true,
+					trustedHeaders: ["x-forwarded-for"],
+				}),
+			);
+			app.get("/", (ctx) => ctx.json({ ip: ctx.clientIp }));
+
+			const server = Bun.serve({
+				port: 0,
+				fetch: app.handleBun,
+			});
+
+			try {
+				const response = await fetch(`http://localhost:${server.port}/`, {
+					headers: {
+						"x-forwarded-for": "6.6.6.6, 5.5.5.5, 203.0.113.7",
+					},
+				});
+
+				const data = await response.json();
+				expect(data.ip).toBe("203.0.113.7");
+			} finally {
+				server.stop();
+			}
+		});
+
+		test("should not use an entry past an invalid one", async () => {
+			app.use(
+				ipExtract({
+					trustProxy: true,
+					trustedProxies: ["127.0.0.0/8", "::1", "10.0.0.0/8"],
+					trustedHeaders: ["x-forwarded-for"],
+				}),
+			);
+			app.get("/", (ctx) => ctx.json({ ip: ctx.clientIp }));
+
+			const server = Bun.serve({
+				port: 0,
+				fetch: app.handleBun,
+			});
+
+			try {
+				const response = await fetch(`http://localhost:${server.port}/`, {
+					headers: {
+						"x-forwarded-for": "6.6.6.6, unknown, 10.0.0.1",
+					},
+				});
+
+				const data = await response.json();
+				expect(data.ip).toMatch(/^(127\.0\.0\.1|::1)/);
+			} finally {
+				server.stop();
+			}
+		});
+
+		test("should read ports and brackets in x-forwarded-for entries", async () => {
+			app.use(
+				ipExtract({
+					trustProxy: true,
+					trustedHeaders: ["x-forwarded-for"],
+				}),
+			);
+			app.get("/", (ctx) => ctx.json({ ip: ctx.clientIp }));
+
+			const server = Bun.serve({
+				port: 0,
+				fetch: app.handleBun,
+			});
+
+			try {
+				const first = await fetch(`http://localhost:${server.port}/`, { headers: { "x-forwarded-for": "203.0.113.7:51234" } });
+				expect((await first.json()).ip).toBe("203.0.113.7");
+				const second = await fetch(`http://localhost:${server.port}/`, { headers: { "x-forwarded-for": "[2001:db8::7]:443" } });
+				expect((await second.json()).ip).toBe("2001:db8::7");
+			} finally {
+				server.stop();
+			}
+		});
+
+		test("should read at most maxProxyChain entries from the right", async () => {
+			app.use(
+				ipExtract({
+					trustProxy: true,
+					trustedProxies: ["127.0.0.0/8", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
 					trustedHeaders: ["x-forwarded-for"],
 					maxProxyChain: 2,
 					logWarnings: false,
@@ -137,14 +250,14 @@ describe("IP Extract Middleware", () => {
 			try {
 				const response = await fetch(`http://localhost:${server.port}/`, {
 					headers: {
-						// Chain longer than maxProxyChain
+						// Three trusted proxies, but only two entries may be read
 						"x-forwarded-for": "1.2.3.4, 10.0.0.1, 172.16.0.1, 192.168.1.1",
 					},
 				});
 
 				const data = await response.json();
-				// Should still return the first valid IP
-				expect(data.ip).toBe("1.2.3.4");
+				// No client among the last two entries, so the direct connection is used
+				expect(data.ip).toMatch(/^(127\.0\.0\.1|::1)/);
 			} finally {
 				server.stop();
 			}
@@ -451,12 +564,63 @@ describe("IP Extract Middleware", () => {
 			try {
 				const response = await fetch(`http://localhost:${server.port}/`, {
 					headers: {
-						"x-forwarded-for": "1.2.3.4, 10.0.0.1",
+						// The client sent "6.6.6.6" and the load balancer appended the address it saw
+						"x-forwarded-for": "6.6.6.6, 1.2.3.4",
 					},
 				});
 
 				const data = await response.json();
 				expect(data.ip).toBe("1.2.3.4");
+			} finally {
+				server.stop();
+			}
+		});
+
+		test("should skip the load balancer address in the GCP configuration", async () => {
+			app.use((ctx, next) => {
+				// Simulate a request from a Google Front End
+				ctx.clientIp = "35.191.10.20";
+				return next();
+			});
+			app.use(ipExtract("gcp"));
+			app.get("/", (ctx) => ctx.json({ ip: ctx.clientIp }));
+
+			const server = Bun.serve({
+				port: 0,
+				fetch: app.handleBun,
+			});
+
+			try {
+				const response = await fetch(`http://localhost:${server.port}/`, {
+					headers: {
+						// "[SUPPLIED_VALUE,] CLIENT_IP, LOAD_BALANCER_IP"
+						"x-forwarded-for": "6.6.6.6, 1.2.3.4, 34.120.0.10",
+					},
+				});
+
+				const data = await response.json();
+				expect(data.ip).toBe("1.2.3.4");
+			} finally {
+				server.stop();
+			}
+		});
+
+		test("should read Azure Application Gateway entries with ports and ignore other headers", async () => {
+			app.use(ipExtract("azure"));
+			app.get("/", (ctx) => ctx.json({ ip: ctx.clientIp }));
+
+			const server = Bun.serve({
+				port: 0,
+				fetch: app.handleBun,
+			});
+
+			try {
+				const forwarded = await fetch(`http://localhost:${server.port}/`, {
+					headers: { "x-forwarded-for": "6.6.6.6:1000, 1.2.3.4:51234", "x-azure-clientip": "6.6.6.6" },
+				});
+				expect((await forwarded.json()).ip).toBe("1.2.3.4");
+				const spoofed = await fetch(`http://localhost:${server.port}/`, { headers: { "x-azure-clientip": "6.6.6.6" } });
+				expect((await spoofed.json()).ip).toMatch(/^(127\.0\.0\.1|::1)/);
 			} finally {
 				server.stop();
 			}
