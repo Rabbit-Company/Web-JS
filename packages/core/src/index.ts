@@ -340,6 +340,15 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		return path.includes("//") ? "/" + this.getPathSegments(path).join("/") : path;
 	}
 
+	// An error handler that itself throws must not escape the framework
+	private async runErrorHandler(handler: (err: Error, ctx: Context<T, B>) => Response | Promise<Response>, err: Error, ctx: Context<T, B>): Promise<Response> {
+		try {
+			return await handler(err, ctx);
+		} catch {
+			return new Response("Internal Server Error", { status: 500 });
+		}
+	}
+
 	/**
 	 * Parses a URL into pathname and search parameters with caching for performance.
 	 * Handles both absolute and relative URLs.
@@ -1339,6 +1348,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		const parsedUrl = this.parseUrl(req.url);
 		const path = parsedUrl.pathname;
 
+		let activeCtx: Context<T, B> | undefined;
 		try {
 			// Match route first
 			const matched = this.match(method, path);
@@ -1349,6 +1359,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			// Ultra-fast path: no middlewares, no parameters, single handler
 			if (this.middlewares.length === 0 && matched.params === EMPTY_PARAMS && matched.handlers?.length === 1) {
 				const ctx = this.createContext(req, EMPTY_PARAMS, parsedUrl, undefined, undefined, matched.route);
+				activeCtx = ctx;
 				const result = await matched.handlers[0](ctx, async () => {});
 				return result instanceof Response ? result : new Response("No response returned by handler", { status: 500 });
 			}
@@ -1356,6 +1367,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			// Fast path: no middlewares, might have parameters
 			if (this.middlewares.length === 0) {
 				const ctx = this.createContext(req, matched.params, parsedUrl, undefined, undefined, matched.route);
+				activeCtx = ctx;
 
 				// Optimized handler execution without allocation
 				const handlers = matched.handlers;
@@ -1408,6 +1420,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 
 			// Create context once
 			const ctx = this.createContext(req, finalParams, parsedUrl, undefined, undefined, matched.route);
+			activeCtx = ctx;
 
 			// Execute middleware and handlers
 			const handlers = matched.handlers;
@@ -1471,8 +1484,9 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 				const errorCtx: Context<T, B> = {
 					req,
 					params: EMPTY_PARAMS,
-					state: {} as T,
+					state: activeCtx?.state ?? ({} as T),
 					env: {} as B,
+					clientIp: activeCtx?.clientIp,
 					// Minimal implementations for error handling
 					text: (data, status = 500) => new Response(data, { status }),
 					json: (data, status = 500) =>
@@ -1492,7 +1506,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 					get: () => undefined as any,
 					redirect: () => new Response(null, { status: 302 }),
 				};
-				return this.errorHandler(err as Error, errorCtx);
+				return this.runErrorHandler(this.errorHandler, err as Error, errorCtx);
 			}
 			return new Response("Internal Server Error", { status: 500 });
 		}
@@ -1513,6 +1527,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		const parsedUrl = this.parseUrl(req.url);
 		const path = parsedUrl.pathname;
 
+		let activeCtx: Context<T, B> | undefined;
 		try {
 			// Match route first
 			const matched = this.match(method, path);
@@ -1523,6 +1538,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			// Ultra-fast path: no middlewares, no parameters, single handler
 			if (this.middlewares.length === 0 && matched.params === EMPTY_PARAMS && matched.handlers?.length === 1) {
 				const ctx = this.createContext(req, EMPTY_PARAMS, parsedUrl, clientIp, env, matched.route);
+				activeCtx = ctx;
 				const result = await matched.handlers[0](ctx, async () => {});
 				return result instanceof Response ? result : new Response("No response returned by handler", { status: 500 });
 			}
@@ -1530,6 +1546,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			// Fast path: no middlewares, might have parameters
 			if (this.middlewares.length === 0) {
 				const ctx = this.createContext(req, matched.params, parsedUrl, clientIp, env, matched.route);
+				activeCtx = ctx;
 
 				// Optimized handler execution without allocation
 				const handlers = matched.handlers;
@@ -1582,6 +1599,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 
 			// Create context once
 			const ctx = this.createContext(req, finalParams, parsedUrl, clientIp, env, matched.route);
+			activeCtx = ctx;
 
 			// Execute middleware and handlers
 			const handlers = matched.handlers;
@@ -1645,9 +1663,9 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 				const errorCtx: Context<T, B> = {
 					req,
 					params: EMPTY_PARAMS,
-					state: {} as T,
+					state: activeCtx?.state ?? ({} as T),
 					env: env || ({} as B),
-					clientIp,
+					clientIp: activeCtx?.clientIp ?? clientIp,
 					// Minimal implementations for error handling
 					text: (data, status = 500) => new Response(data, { status }),
 					json: (data, status = 500) =>
@@ -1667,7 +1685,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 					get: () => undefined as any,
 					redirect: () => new Response(null, { status: 302 }),
 				};
-				return this.errorHandler(err as Error, errorCtx);
+				return this.runErrorHandler(this.errorHandler, err as Error, errorCtx);
 			}
 			return new Response("Internal Server Error", { status: 500 });
 		}
@@ -1727,7 +1745,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		} catch (err) {
 			// Refuse the upgrade rather than skip a failing middleware (it may be the one doing authentication)
 			if (this.errorHandler) {
-				return { response: await this.errorHandler(err as Error, ctx) };
+				return { response: await this.runErrorHandler(this.errorHandler, err as Error, ctx) };
 			}
 			return { response: new Response("Internal Server Error", { status: 500 }) };
 		}

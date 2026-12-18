@@ -1301,6 +1301,52 @@ describe("Web Framework", () => {
 			expect(await res.text()).toBe("Error: Custom error");
 		});
 
+		it("should fall back to 500 when the error handler throws", async () => {
+			const app = new Web();
+			app.use(async (_c, next) => {
+				await next();
+			});
+			app.onError(() => {
+				throw new Error("Handler failure");
+			});
+			app.get("/error", () => {
+				throw new Error("Route error");
+			});
+
+			const res = await app.handle(mockRequest("/error"));
+			expect(res.status).toBe(500);
+		});
+
+		it("should give the error handler the client IP and state set by middleware", async () => {
+			const app = new Web<{ site: string }>();
+			app.use(async (c, next) => {
+				c.clientIp = "203.0.113.7";
+				c.state.site = "example";
+				await next();
+			});
+			app.onError((_err, c) => c.json({ ip: c.clientIp, site: c.state.site }));
+			app.get("/error", () => {
+				throw new Error("Route error");
+			});
+
+			const res = await app.handle(mockRequest("/error"));
+			expect(res.status).toBe(500);
+			expect(await res.json()).toEqual({ ip: "203.0.113.7", site: "example" });
+		});
+
+		it("should fall back to 500 when an async error handler rejects", async () => {
+			const app = new Web();
+			app.onError(async () => {
+				throw new Error("Handler failure");
+			});
+			app.get("/error", () => {
+				throw new Error("Route error");
+			});
+
+			const res = await app.handle(mockRequest("/error"));
+			expect(res.status).toBe(500);
+		});
+
 		it("should handle async errors", async () => {
 			const app = new Web();
 			app.get("/async-error", async () => {
