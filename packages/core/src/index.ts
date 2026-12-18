@@ -816,9 +816,14 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		let wildcard: string | undefined;
 		let node = root;
 		let i = 0;
+		let fallback: { target: TrieNode<T, B>; valueCount: number; index: number } | undefined;
 
 		while (node && i < segments.length) {
 			const segment = segments[i];
+
+			if (node.wildcardChild?.handlers) {
+				fallback = { target: node.wildcardChild, valueCount: values.length, index: i };
+			}
 
 			// Try static child first (most common case)
 			const staticChild = node.children.get(segment!);
@@ -843,10 +848,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 				break;
 			}
 
-			if (this.routeMatchCache.size < 500) {
-				this.routeMatchCache.set(cacheKey, null);
-			}
-			return null;
+			return this.matchFallback(cacheKey, segments, values, fallback);
 		}
 
 		// Check if we've consumed all segments or hit a wildcard
@@ -872,10 +874,26 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			}
 		}
 
+		return this.matchFallback(cacheKey, segments, values, fallback);
+	}
+
+	private matchFallback(
+		cacheKey: string,
+		segments: string[],
+		values: string[],
+		fallback: { target: TrieNode<T, B>; valueCount: number; index: number } | undefined,
+	): RouteMatch<T, B> | null {
+		const result = fallback
+			? {
+					handlers: fallback.target.handlers!,
+					params: this.buildParams(fallback.target, values.slice(0, fallback.valueCount), segments.slice(fallback.index).join("/")),
+					route: fallback.target.path,
+				}
+			: null;
 		if (this.routeMatchCache.size < 500) {
-			this.routeMatchCache.set(cacheKey, null);
+			this.routeMatchCache.set(cacheKey, result);
 		}
-		return null;
+		return result;
 	}
 
 	/**

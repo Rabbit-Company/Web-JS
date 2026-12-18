@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/web-monorepo",
-	"version": "0.22.1",
+	"version": "0.22.2",
 	"description": "High-performance web framework monorepo",
 	"private": true,
 	"type": "module",

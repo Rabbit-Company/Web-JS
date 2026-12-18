@@ -1692,6 +1692,34 @@ describe("Web Framework", () => {
 			expect(await (await app.handle(mockRequest("/"))).text()).toBe("root");
 		});
 
+		it("should fall back to a wildcard route when a static branch has no matching route", async () => {
+			const app = new Web();
+			app.get("/.well-known/acme-challenge/:token", (c) => c.json({ token: c.params.token }));
+			app.get("/users/:id/profile", (c) => c.text("profile"));
+			app.get("/users/:id/*", (c) => c.json({ id: c.params.id, rest: c.params["*"] }));
+			app.get("/*", (c) => c.json({ rest: c.params["*"] }));
+
+			expect(await (await app.handle(mockRequest("/.well-known/acme-challenge/abc"))).json()).toEqual({ token: "abc" });
+			expect(await (await app.handle(mockRequest("/.well-known/mta-sts.txt"))).json()).toEqual({ rest: ".well-known/mta-sts.txt" });
+			expect(await (await app.handle(mockRequest("/.well-known/acme-challenge/abc/extra"))).json()).toEqual({
+				rest: ".well-known/acme-challenge/abc/extra",
+			});
+			expect(await (await app.handle(mockRequest("/.well-known/acme-challenge"))).json()).toEqual({ rest: ".well-known/acme-challenge" });
+			expect(await (await app.handle(mockRequest("/users/7/profile"))).text()).toBe("profile");
+			expect(await (await app.handle(mockRequest("/users/7/settings/mail"))).json()).toEqual({ id: "7", rest: "settings/mail" });
+			expect(await (await app.handle(mockRequest("/users"))).json()).toEqual({ rest: "users" });
+			expect(app.match("GET", "/.well-known/openpgpkey/example.com/policy")?.route).toBe("/*");
+		});
+
+		it("should still return 404 when no wildcard route covers the path", async () => {
+			const app = new Web();
+			app.get("/.well-known/acme-challenge/:token", (c) => c.text("acme"));
+			app.get("/api/*", (c) => c.text("api"));
+
+			expect((await app.handle(mockRequest("/.well-known/mta-sts.txt"))).status).toBe(404);
+			expect((await app.handle(mockRequest("/other"))).status).toBe(404);
+		});
+
 		it("should match a wildcard in the middle of middleware paths like routes do", async () => {
 			const app = new Web();
 			app.use("/a/*/b", async (c, next) => {
