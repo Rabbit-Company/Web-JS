@@ -20,6 +20,8 @@ export interface IpExtractionConfig {
 	 * List of trusted proxy IPs or CIDR ranges.
 	 * Only trust headers if request comes from these IPs.
 	 * Supports IPv4 and IPv6 CIDR notation.
+	 * The connecting address comes from the runtime adapter (listen, handleBun, handleDeno, handleNode, handleCloudflare).
+	 * A request passed to app.handle() has no connecting address, so its headers are trusted without this check.
 	 * @example ['10.0.0.0/8', '172.16.0.0/12', '192.168.1.1']
 	 */
 	trustedProxies?: string[];

@@ -1,7 +1,7 @@
 import type { Context, Middleware } from "@rabbit-company/web";
 // Re-exported for compatibility with earlier releases; prefer importing these from "@rabbit-company/web"
 export type { Context, Middleware, Next } from "@rabbit-company/web";
-import { isIpv4InCidr, isIpv6InCidr } from "./internal/ip.ts";
+import { expandIpv6, isIpv4InCidr, isIpv6InCidr } from "./internal/ip.ts";
 
 /**
  * IP restriction middleware configuration
@@ -197,7 +197,7 @@ export function ipRestriction<T extends Record<string, unknown>, B extends Recor
 		}
 
 		// Normalize IP
-		const normalizedIp = normalizeIp(clientIp);
+		const normalizedIp = unwrapMappedIpv4(normalizeIp(clientIp));
 
 		// Check if IP is in the list
 		const isInList = isIpInList(normalizedIp, processedIps);
@@ -304,7 +304,7 @@ function processIpList(ips: string[]): ProcessedIp[] {
 			// Single IP
 			return {
 				type: "single",
-				value: normalizeIp(trimmed),
+				value: comparisonKey(unwrapMappedIpv4(normalizeIp(trimmed))),
 			};
 		}
 	});
@@ -320,7 +320,7 @@ function processIpList(ips: string[]): ProcessedIp[] {
 function isIpInList(ip: string, list: ProcessedIp[]): boolean {
 	for (const item of list) {
 		if (item.type === "single") {
-			if (ip === item.value) {
+			if (comparisonKey(ip) === item.value) {
 				return true;
 			}
 		} else if (item.cidr) {
@@ -374,6 +374,30 @@ function normalizeIp(ip: string): string {
  * @returns True if valid IPv4
  * @internal
  */
+/**
+ * Turns an IPv4-mapped IPv6 address, dotted or in hex ("::ffff:7f00:1"), into plain IPv4.
+ *
+ * @param ip - A normalized IP address
+ * @returns The IPv4 address, or the input unchanged
+ */
+function unwrapMappedIpv4(ip: string): string {
+	if (!ip.includes(":") || !isIpv6(ip)) return ip;
+	const hex = expandIpv6(ip);
+	if (!hex.startsWith("00000000000000000000ffff")) return ip;
+	const value = parseInt(hex.slice(24), 16);
+	return [value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255].join(".");
+}
+
+/**
+ * Builds the form used to compare single addresses, so different spellings of one IPv6 address are equal.
+ *
+ * @param ip - A normalized IP address
+ * @returns The fully expanded IPv6 address, or the input for IPv4
+ */
+function comparisonKey(ip: string): string {
+	return ip.includes(":") && isIpv6(ip) ? expandIpv6(ip) : ip;
+}
+
 function isIpv4(ip: string): boolean {
 	const parts = ip.split(".");
 	if (parts.length !== 4) return false;

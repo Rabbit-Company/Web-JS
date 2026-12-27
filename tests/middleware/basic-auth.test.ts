@@ -252,3 +252,15 @@ describe("Basic Auth Middleware", () => {
 		}
 	});
 });
+
+describe("Basic auth realm quoting", () => {
+	it("escapes quotes, backslashes and control characters in the realm", async () => {
+		const app = new Web();
+		app.use(basicAuth({ realm: 'My "App" \\ x\r\nX-Injected: 1', validate: () => false }));
+		app.get("/", (ctx) => ctx.text("ok"));
+
+		const res = await app.handle(new Request("http://localhost/"));
+		expect(res.headers.get("www-authenticate")).toBe('Basic realm="My \\"App\\" \\\\ xX-Injected: 1"');
+		expect(res.headers.get("x-injected")).toBeNull();
+	});
+});

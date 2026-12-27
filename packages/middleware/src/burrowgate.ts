@@ -16,6 +16,7 @@ export type {
 	BurrowGateClientOptions,
 	BurrowGateSession,
 	BurrowGateUser,
+	FetchLike,
 	OriginVerificationFailureReason,
 	OriginVerifiedRequest,
 } from "@rabbit-company/burrowgate-auth";

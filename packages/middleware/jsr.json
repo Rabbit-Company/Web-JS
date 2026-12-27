@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/web-middleware",
-	"version": "0.22.2",
+	"version": "0.23.0",
 	"license": "MIT",
 	"exports": {
 		"./basic-auth": "./src/basic-auth.ts",
@@ -9,9 +9,11 @@
 		"./burrowgate": "./src/burrowgate.ts",
 		"./cache": "./src/cache.ts",
 		"./cors": "./src/cors.ts",
+		"./csrf": "./src/csrf.ts",
 		"./ip-extract": "./src/ip-extract.ts",
 		"./ip-restriction": "./src/ip-restriction.ts",
 		"./logger": "./src/logger.ts",
+		"./oidc": "./src/oidc.ts",
 		"./rate-limit": "./src/rate-limit.ts"
 	},
 	"publish": {

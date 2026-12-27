@@ -68,6 +68,7 @@ export function basicAuth<T extends Record<string, unknown> = Record<string, unk
 	options: BasicAuthOptions<T, B>,
 ): Middleware<T, B> {
 	const { skip, validate, realm = "Restricted", contextKey = "user" as keyof T } = options;
+	const challenge = `Basic realm=${quoteRealm(realm)}`;
 
 	return async (ctx: Context<T, B>, next) => {
 		// Check if we should skip this request
@@ -78,7 +79,7 @@ export function basicAuth<T extends Record<string, unknown> = Record<string, unk
 		const auth = ctx.req.headers.get("Authorization");
 
 		if (!auth || !auth.startsWith("Basic ")) {
-			ctx.header("WWW-Authenticate", `Basic realm="${realm}"`);
+			ctx.header("WWW-Authenticate", challenge);
 			return ctx.text("Unauthorized", 401);
 		}
 
@@ -96,7 +97,7 @@ export function basicAuth<T extends Record<string, unknown> = Record<string, unk
 			const isValid = await validate(username, password, ctx);
 
 			if (!isValid) {
-				ctx.header("WWW-Authenticate", `Basic realm="${realm}"`);
+				ctx.header("WWW-Authenticate", challenge);
 				return ctx.text("Unauthorized", 401);
 			}
 
@@ -106,4 +107,14 @@ export function basicAuth<T extends Record<string, unknown> = Record<string, unk
 			return ctx.text("Invalid credentials", 400);
 		}
 	};
+}
+
+/**
+ * Quotes a realm for the WWW-Authenticate header, escaping quotes and backslashes and dropping control characters.
+ *
+ * @param realm - The realm name
+ * @returns The realm as a quoted string
+ */
+function quoteRealm(realm: string): string {
+	return `"${realm.replace(/[\x00-\x1f\x7f]/g, "").replace(/["\\]/g, "\\$&")}"`;
 }

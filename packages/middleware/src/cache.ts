@@ -165,6 +165,15 @@ export interface CacheConfig {
 	cachePrivate?: boolean;
 
 	/**
+	 * Whether to also use the cache for requests that carry an Authorization or Cookie header,
+	 * and to store responses that set cookies. Those responses are usually different for every user,
+	 * so by default such requests skip the cache, unless that header is listed in `varyHeaders`
+	 * (which keeps a separate entry for each value). Enable only when the response is the same for everyone.
+	 * @default false
+	 */
+	cacheAuthenticated?: boolean;
+
+	/**
 	 * Paths to exclude from caching
 	 * @default []
 	 */
@@ -234,7 +243,8 @@ interface MemoryCacheItem {
 }
 
 /**
- * In-memory cache implementation with automatic expiry
+ * In-memory cache implementation with automatic expiry.
+ * Holds at most `maxEntries` entries and drops the oldest one when full.
  *
  * @class MemoryCache
  * @implements {CacheStorage}
@@ -250,6 +260,16 @@ export class MemoryCache implements CacheStorage {
 	private cache = new Map<string, MemoryCacheItem>();
 	/** Cleanup timers map */
 	private timers = new Map<string, ReturnType<typeof setTimeout>>();
+	/** Maximum number of entries */
+	private maxEntries: number;
+
+	/**
+	 * Creates an in-memory cache
+	 * @param {number} maxEntries - Maximum number of entries to keep (default 1000)
+	 */
+	constructor(maxEntries = 1000) {
+		this.maxEntries = maxEntries;
+	}
 
 	/**
 	 * Retrieve a cache entry
@@ -290,6 +310,13 @@ export class MemoryCache implements CacheStorage {
 		const expiry = ttl ? Date.now() + ttl * 1000 : undefined;
 		// For stale-while-revalidate, keep entry longer than TTL
 		const deleteAt = ttl && maxStaleAge ? Date.now() + (ttl + maxStaleAge) * 1000 : expiry;
+
+		this.cache.delete(key);
+		while (this.cache.size >= this.maxEntries) {
+			const oldest = this.cache.keys().next().value;
+			if (oldest === undefined) break;
+			await this.delete(oldest);
+		}
 
 		this.cache.set(key, { entry, expiry, deleteAt });
 
@@ -371,7 +398,7 @@ export class MemoryCache implements CacheStorage {
 interface LRUCacheItem {
 	/** The cached entry */
 	entry: CacheEntry;
-	/** Expiry timestamp */
+	/** Time after which the entry is removed, including the allowed stale time */
 	expiry?: number;
 }
 
@@ -427,7 +454,7 @@ export class LRUCache implements CacheStorage {
 	 * @param {string} key - The cache key
 	 * @param {CacheEntry} entry - The cache entry
 	 * @param {number} [ttl] - Time to live in seconds
-	 * @param {number} [maxStaleAge] - Maximum stale age (unused in LRU)
+	 * @param {number} [maxStaleAge] - Extra seconds to keep the entry after it expires, for stale-while-revalidate
 	 * @returns {Promise<void>}
 	 */
 	async set(key: string, entry: CacheEntry, ttl?: number, maxStaleAge?: number): Promise<void> {
@@ -443,7 +470,7 @@ export class LRUCache implements CacheStorage {
 			}
 		}
 
-		const expiry = ttl ? Date.now() + ttl * 1000 : undefined;
+		const expiry = ttl ? Date.now() + (ttl + (maxStaleAge ?? 0)) * 1000 : undefined;
 		this.cache.set(key, { entry, expiry });
 	}
 
@@ -689,6 +716,7 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 		addCacheHeader: true,
 		cacheHeaderName: "x-cache-status",
 		cachePrivate: false,
+		cacheAuthenticated: false,
 		excludePaths: [],
 		includePaths: undefined,
 		staleWhileRevalidate: false,
@@ -711,6 +739,20 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 
 	// Background revalidation tracker
 	const revalidating = new Set<string>();
+	const keyedHeaders = new Set(options.varyHeaders.map((header) => header.toLowerCase()));
+
+	/**
+	 * Tells whether a cached entry may still be served, fresh or within the stale-while-revalidate window.
+	 */
+	function isServable(entry: CacheEntry): boolean {
+		const age = Math.floor((Date.now() - entry.timestamp) / 1000);
+		let ttl = options.ttl;
+		if (options.respectCacheControl) {
+			const ccTTL = getTTLFromCacheControl(parseCacheControl(new Headers(entry.headers).get("cache-control")));
+			if (ccTTL !== null) ttl = ccTTL;
+		}
+		return age < ttl || (options.staleWhileRevalidate && age < ttl + (options.maxStaleAge || 0));
+	}
 
 	/**
 	 * Store response in cache
@@ -729,6 +771,10 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 			if (cc["private"] && !options.cachePrivate) {
 				return;
 			}
+		}
+
+		if (!options.cacheAuthenticated && response.headers.has("set-cookie")) {
+			return;
 		}
 
 		// Clone response to read body
@@ -768,7 +814,7 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 		// Store in cache with error handling
 		if (ttl > 0) {
 			try {
-				await options.storage.set(key, entry, ttl, options.maxStaleAge);
+				await options.storage.set(key, entry, ttl, options.staleWhileRevalidate ? options.maxStaleAge : 0);
 			} catch (error) {
 				// Ignore storage errors
 			}
@@ -804,6 +850,13 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 			return next();
 		}
 
+		if (
+			!options.cacheAuthenticated &&
+			((ctx.req.headers.has("authorization") && !keyedHeaders.has("authorization")) || (ctx.req.headers.has("cookie") && !keyedHeaders.has("cookie")))
+		) {
+			return next();
+		}
+
 		// Generate cache key
 		let cacheKey = options.keyGenerator(ctx);
 
@@ -831,7 +884,7 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 		}
 
 		// Handle conditional requests
-		if (cached && ctx.req.headers.get("if-none-match") === cached.etag) {
+		if (cached && cached.etag && ctx.req.headers.get("if-none-match") === cached.etag && isServable(cached)) {
 			const age = Math.floor((Date.now() - cached.timestamp) / 1000);
 			const headers = new Headers(cached.headers);
 
@@ -883,37 +936,23 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 				if (isStale && !revalidating.has(cacheKey)) {
 					revalidating.add(cacheKey);
 
-					// Use the most appropriate async scheduling method
-					const scheduleRevalidation = () => {
-						(async () => {
-							try {
-								const revalidateHeaders = new Headers(ctx.req.headers);
-								revalidateHeaders.set("x-cache-bypass", "revalidation");
-
-								const url = new URL(ctx.req.url);
-								const bgResponse = await fetch(url.toString(), {
-									method: ctx.req.method,
-									headers: revalidateHeaders,
-								});
-
-								if (bgResponse.ok && options.shouldCache(ctx, bgResponse)) {
-									await storeCachedResponse(cacheKey, bgResponse.clone());
-								}
-							} catch {
-								// Ignore revalidation errors
-							} finally {
-								revalidating.delete(cacheKey);
+					const revalidate = async () => {
+						try {
+							const fresh = await next();
+							if (fresh instanceof Response && fresh.ok && options.shouldCache(ctx, fresh)) {
+								await storeCachedResponse(cacheKey, fresh);
 							}
-						})();
+						} catch {
+						} finally {
+							revalidating.delete(cacheKey);
+						}
 					};
 
-					// setImmediate where the runtime provides it (Node.js, Bun), otherwise the next timer tick
 					const { setImmediate } = globalThis as { setImmediate?: (callback: () => void) => unknown };
-					if (setImmediate) setImmediate(scheduleRevalidation);
-					else setTimeout(scheduleRevalidation, 0);
+					if (setImmediate) setImmediate(revalidate);
+					else setTimeout(revalidate, 0);
 				}
 
-				// Return the stale response immediately
 				const response = new Response(cached.body, {
 					status: cached.status,
 					headers,

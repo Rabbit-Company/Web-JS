@@ -69,8 +69,122 @@ class TrieNode<T extends Record<string, unknown> = Record<string, unknown>, B ex
 /** Frozen empty object used as default params to avoid object allocation */
 const EMPTY_PARAMS = Object.freeze({});
 
-/** Empty URLSearchParams instance used as default query params */
-const EMPTY_SEARCH_PARAMS = new URLSearchParams();
+/**
+ * Percent-decodes a path segment, keeping it as it is when its escapes are malformed (such as "%E0%A4"),
+ * so a bad request reaches the handler instead of failing with a server error.
+ *
+ * @param segment - The raw path segment
+ * @returns The decoded segment, or the raw one
+ */
+function decodeSegment(segment: string): string {
+	if (!segment.includes("%")) return segment;
+	try {
+		return decodeURIComponent(segment);
+	} catch {
+		return segment;
+	}
+}
+
+/** Host header values accepted by the Node.js adapter: a host name or IP address with an optional port */
+const NODE_HOST = /^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
+
+/**
+ * Turns a Node.js request target into a path with its query.
+ * Absolute targets ("http://host/path") keep only their path, and anything else becomes "/".
+ *
+ * @param target - The request target from IncomingMessage.url
+ * @returns The path and query, always starting with "/"
+ */
+function nodeRequestTarget(target: unknown): string {
+	if (typeof target !== "string") return "/";
+	if (target.startsWith("/")) return target;
+	if (/^https?:\/\//i.test(target)) {
+		try {
+			const url = new URL(target);
+			return url.pathname + url.search;
+		} catch {
+			return "/";
+		}
+	}
+	return "/";
+}
+
+/** A Node.js request body exposed as a web stream */
+interface NodeBody {
+	/** The body as a ReadableStream, read on demand */
+	stream: ReadableStream<Uint8Array>;
+	/** Drops whatever the handler did not read, once the response is sent */
+	discard: () => void;
+}
+
+/**
+ * Exposes a Node.js request body as a ReadableStream that reads from the socket only as fast as it is consumed,
+ * so a large upload is never held in memory unless the handler reads it.
+ *
+ * @param req - The Node.js IncomingMessage
+ * @returns The stream and a function that drains the rest after the response
+ */
+function nodeBodyStream(req: any): NodeBody {
+	let done = false;
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			req.on("data", (chunk: Uint8Array) => {
+				if (done) return;
+				controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+				if ((controller.desiredSize ?? 1) <= 0) req.pause();
+			});
+			req.on("end", () => {
+				if (done) return;
+				done = true;
+				controller.close();
+			});
+			req.on("error", (error: unknown) => {
+				if (done) return;
+				done = true;
+				controller.error(error);
+			});
+		},
+		pull() {
+			req.resume();
+		},
+		cancel() {
+			done = true;
+			req.resume();
+		},
+	});
+	return {
+		stream,
+		discard: () => {
+			if (done) return;
+			done = true;
+			req.resume();
+		},
+	};
+}
+
+/**
+ * Reads the media type of a Content-Type header, without parameters and in lower case.
+ *
+ * @param header - The Content-Type header value
+ * @returns The media type, such as "application/json", or an empty string
+ */
+function mediaType(header: string | null): string {
+	if (!header) return "";
+	const end = header.indexOf(";");
+	return (end === -1 ? header : header.slice(0, end)).trim().toLowerCase();
+}
+
+/**
+ * Builds a request's query reader. Each request gets its own URLSearchParams, created on first use,
+ * so changes made by one request never reach another one with the same URL.
+ *
+ * @param searchParams - The parsed (and possibly cached) query parameters
+ * @returns A function returning the same per-request URLSearchParams on every call
+ */
+function queryReader(searchParams?: URLSearchParams): () => URLSearchParams {
+	let query: URLSearchParams | undefined;
+	return () => (query ??= new URLSearchParams(searchParams));
+}
 
 /**
  * High-performance web framework with trie-based routing, middleware support, and extensive caching.
@@ -340,7 +454,15 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		return path.includes("//") ? "/" + this.getPathSegments(path).join("/") : path;
 	}
 
-	// An error handler that itself throws must not escape the framework
+	/**
+	 * Runs an error handler so that an error it throws itself cannot escape the framework.
+	 *
+	 * @param handler - The error handler to run
+	 * @param err - The error being handled
+	 * @param ctx - The request context
+	 * @returns The handler's response, or a 500 response when the handler throws
+	 * @private
+	 */
 	private async runErrorHandler(handler: (err: Error, ctx: Context<T, B>) => Response | Promise<Response>, err: Error, ctx: Context<T, B>): Promise<Response> {
 		try {
 			return await handler(err, ctx);
@@ -787,7 +909,20 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	 * ```
 	 */
 	match(method: Method, path: string): RouteMatch<T, B> | null {
-		// Check route match cache first
+		const result = this.matchRoute(method, path);
+		return result && result.params !== EMPTY_PARAMS ? { ...result, params: { ...result.params } } : result;
+	}
+
+	/**
+	 * Finds the route for a method and path, using the route match cache.
+	 * The returned object may be shared with other requests, so it must not be handed to handlers.
+	 *
+	 * @param method - HTTP method to match
+	 * @param path - URL path to match
+	 * @returns The cached or newly built match, or null when nothing matched
+	 * @private
+	 */
+	private matchRoute(method: Method, path: string): RouteMatch<T, B> | null {
 		const cacheKey = `${method}:${path}`;
 		const cached = this.routeMatchCache.get(cacheKey);
 		if (cached !== undefined) return cached;
@@ -835,7 +970,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 
 			// Try param child
 			if (node.paramChild) {
-				values.push(decodeURIComponent(segment!));
+				values.push(decodeSegment(segment!));
 				node = node.paramChild.node;
 				i++;
 				continue;
@@ -877,6 +1012,16 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		return this.matchFallback(cacheKey, segments, values, fallback);
 	}
 
+	/**
+	 * Resolves a request with the deepest wildcard route seen while walking the trie, when no exact route matched.
+	 *
+	 * @param cacheKey - The route match cache key for this request
+	 * @param segments - The request path segments
+	 * @param values - The parameter values collected so far
+	 * @param fallback - The deepest wildcard node seen, with its parameter count and segment index
+	 * @returns The matched handlers and parameters, or null when there is no fallback
+	 * @private
+	 */
 	private matchFallback(
 		cacheKey: string,
 		segments: string[],
@@ -1272,12 +1417,12 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			},
 			body: async <U>(): Promise<U> => {
 				if (!req.body) return {} as U;
-				const type = req.headers.get("content-type") ?? "";
-				if (type.includes("application/x-www-form-urlencoded")) {
+				const type = mediaType(req.headers.get("content-type"));
+				if (type === "application/x-www-form-urlencoded") {
 					const formData = await req.formData();
 					return Object.fromEntries(formData.entries()) as U;
 				}
-				return type.includes("application/json") ? (req.json() as Promise<U>) : ({} as U);
+				return type === "application/json" || type.endsWith("+json") ? (req.json() as Promise<U>) : ({} as U);
 			},
 			json: (data: unknown, status = 200, headers?: Record<string, string>) => {
 				const allHeaders = headers ? new Headers(responseHeaders) : responseHeaders;
@@ -1318,7 +1463,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 					headers: allHeaders,
 				});
 			},
-			query: () => parsedUrl.searchParams || EMPTY_SEARCH_PARAMS,
+			query: queryReader(parsedUrl.searchParams),
 		};
 
 		return ctx;
@@ -1517,7 +1662,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 							status,
 							headers: new Headers({ "Content-Type": "text/html; charset=utf-8" }),
 						}),
-					query: () => parsedUrl.searchParams || EMPTY_SEARCH_PARAMS,
+					query: queryReader(parsedUrl.searchParams),
 					body: async () => ({}) as any,
 					header: () => {},
 					set: () => {},
@@ -1696,7 +1841,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 							status,
 							headers: new Headers({ "Content-Type": "text/html; charset=utf-8" }),
 						}),
-					query: () => parsedUrl.searchParams || EMPTY_SEARCH_PARAMS,
+					query: queryReader(parsedUrl.searchParams),
 					body: async () => ({}) as any,
 					header: () => {},
 					set: () => {},
@@ -1773,7 +1918,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 				clientIp: ctx.clientIp || directIp,
 				url: path,
 				params,
-				query: parsedUrl.searchParams || EMPTY_SEARCH_PARAMS,
+				query: new URLSearchParams(parsedUrl.searchParams),
 			},
 		};
 	}
@@ -1881,17 +2026,16 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	async handleNode(nodeReq: unknown, nodeRes: unknown): Promise<void> {
 		const req = nodeReq as any;
 		const res = nodeRes as any;
+		let body: NodeBody | null = null;
 
 		try {
 			// Extract client IP from Node.js request
 			const clientIp: string | undefined = req.socket?.remoteAddress;
 
-			// Convert Node.js request to Web Request
-			const host = req.headers.host || "localhost";
 			const protocol = req.socket?.encrypted ? "https" : "http";
-			const url = `${protocol}://${host}${req.url}`;
+			const host = typeof req.headers.host === "string" && NODE_HOST.test(req.headers.host) ? req.headers.host : "localhost";
+			const url = `${protocol}://${host}${nodeRequestTarget(req.url)}`;
 
-			// Create headers
 			const headers = new Headers();
 			for (const [key, value] of Object.entries(req.headers)) {
 				if (value) {
@@ -1903,49 +2047,28 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 				}
 			}
 
-			// Handle request body
-			let body: BodyInit | null = null;
-			if (req.method !== "GET" && req.method !== "HEAD") {
-				// Collect body data
-				const chunks: Uint8Array[] = [];
-				let length = 0;
-				await new Promise<void>((resolve, reject) => {
-					req.on("data", (chunk: Uint8Array) => {
-						chunks.push(chunk);
-						length += chunk.byteLength;
-					});
-					req.on("end", () => resolve());
-					req.on("error", reject);
-				});
+			const hasBody =
+				req.method !== "GET" &&
+				req.method !== "HEAD" &&
+				(req.headers["transfer-encoding"] !== undefined || (req.headers["content-length"] !== undefined && req.headers["content-length"] !== "0"));
+			body = hasBody ? nodeBodyStream(req) : null;
 
-				if (chunks.length > 0) {
-					const merged = new Uint8Array(length);
-					let offset = 0;
-					for (const chunk of chunks) {
-						merged.set(chunk, offset);
-						offset += chunk.byteLength;
-					}
-					body = merged;
-				}
-			}
-
-			// Create Web Request
 			const webRequest = new Request(url, {
 				method: req.method,
 				headers,
-				body,
+				body: body?.stream ?? null,
 				// @ts-ignore - Node.js doesn't have duplex, but it's safe to ignore
 				duplex: "half",
 			});
 
-			// Handle the request with extracted IP
 			const response = await this.handleWithIp(webRequest, clientIp);
 
-			// Convert Web Response to Node.js response
-			const responseHeaders: Record<string, string> = {};
+			const responseHeaders: Record<string, string | string[]> = {};
 			response.headers.forEach((value, key) => {
-				responseHeaders[key] = value;
+				if (key !== "set-cookie") responseHeaders[key] = value;
 			});
+			const cookies = response.headers.getSetCookie();
+			if (cookies.length > 0) responseHeaders["set-cookie"] = cookies;
 
 			res.writeHead(response.status, responseHeaders);
 
@@ -1970,6 +2093,8 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 				res.writeHead(500, { "Content-Type": "text/plain" });
 			}
 			res.end("Internal Server Error");
+		} finally {
+			body?.discard();
 		}
 	}
 
@@ -2116,7 +2241,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			const denoServer = denoGlobal.Deno.serve(serverConfig, handler) as DenoServerInstance;
 
 			const server: Server = {
-				port,
+				port: denoServer.addr?.port ?? port,
 				hostname,
 				runtime: "deno",
 				instance: denoServer,
@@ -2230,8 +2355,9 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 				});
 			});
 
+			const address = nodeServer.address?.();
 			const server: Server = {
-				port,
+				port: typeof address === "object" && address !== null ? address.port : port,
 				hostname,
 				runtime: "node",
 				instance: nodeServer,
@@ -2435,7 +2561,7 @@ function createPathMatcherSegments(patternSegments: string[]): (urlSegments: str
 
 			if (seg.startsWith(":")) {
 				if (!part) return { matched: false, params: {} };
-				params[seg.slice(1)] = decodeURIComponent(part);
+				params[seg.slice(1)] = decodeSegment(part);
 			} else if (seg !== part) {
 				return { matched: false, params: {} };
 			}

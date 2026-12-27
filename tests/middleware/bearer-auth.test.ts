@@ -701,3 +701,14 @@ describe("Bearer Authentication Middleware", () => {
 		});
 	});
 });
+
+describe("Bearer auth realm quoting", () => {
+	it("escapes quotes in the realm", async () => {
+		const app = new Web();
+		app.use(bearerAuth({ realm: 'API "v1"', validate: () => false }));
+		app.get("/", (ctx) => ctx.text("ok"));
+
+		const res = await app.handle(new Request("http://localhost/"));
+		expect(res.headers.get("www-authenticate")).toBe('Bearer realm="API \\"v1\\""');
+	});
+});

@@ -264,8 +264,10 @@ export interface Context<T extends Record<string, unknown> = Record<string, unkn
 	 */
 	query: () => URLSearchParams;
 	/**
-	 * Context method to parse and return the request body as JSON.
-	 * Automatically handles content-type detection and parsing.
+	 * Context method to parse and return the request body.
+	 * Parses JSON when the media type is application/json or ends in +json,
+	 * and form fields when it is application/x-www-form-urlencoded.
+	 * Any other media type returns an empty object.
 	 *
 	 * @template U - Type of the expected response body
 	 * @returns {Promise<U>} Parsed request body
@@ -560,6 +562,8 @@ export interface NodeServerInstance {
 	close(callback?: (err?: Error) => void): void;
 	on(event: string, listener: (...args: any[]) => void): void;
 	off(event: string, listener: (...args: any[]) => void): void;
+	/** The bound address, with the port chosen by the system when port 0 was asked for */
+	address?(): { port: number } | string | null;
 }
 
 /**
@@ -569,6 +573,8 @@ export interface NodeServerInstance {
 export interface DenoServerInstance {
 	finished: Promise<void>;
 	shutdown(): Promise<void>;
+	/** The bound address, with the port chosen by the system when port 0 was asked for */
+	addr?: { hostname: string; port: number };
 }
 
 /**

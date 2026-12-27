@@ -96,6 +96,7 @@ async function buildAllMiddleware() {
 					outdir: `${distPath}`,
 					target: "node",
 					format: "esm",
+					external: ["@rabbit-company/oidc"],
 				});
 
 				if (!build.success) {

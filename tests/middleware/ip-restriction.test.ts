@@ -674,3 +674,29 @@ describe("IP Restriction Middleware", () => {
 		});
 	});
 });
+
+describe("IP restriction address spellings", () => {
+	async function status(ips: string[], mode: "whitelist" | "blacklist", clientIp: string) {
+		const app = new Web();
+		app.use(async (ctx, next) => {
+			ctx.clientIp = clientIp;
+			return next();
+		});
+		app.use(ipRestriction({ mode, ips }));
+		app.get("/", (ctx) => ctx.text("ok"));
+		return (await app.handle(new Request("http://localhost/"))).status;
+	}
+
+	it("matches different spellings of the same IPv6 address", async () => {
+		expect(await status(["2001:db8::1"], "blacklist", "2001:0db8:0000:0000:0000:0000:0000:0001")).toBe(403);
+		expect(await status(["2001:0DB8:0:0::1"], "whitelist", "2001:db8::1")).toBe(200);
+		expect(await status(["2001:db8::1"], "whitelist", "2001:db8::2")).toBe(403);
+	});
+
+	it("treats IPv4-mapped IPv6 addresses in any spelling as IPv4", async () => {
+		expect(await status(["127.0.0.1"], "blacklist", "::ffff:7f00:1")).toBe(403);
+		expect(await status(["127.0.0.1"], "blacklist", "::FFFF:127.0.0.1")).toBe(403);
+		expect(await status(["10.0.0.0/8"], "whitelist", "::ffff:a00:5")).toBe(200);
+		expect(await status(["::ffff:10.0.0.5"], "whitelist", "10.0.0.5")).toBe(200);
+	});
+});

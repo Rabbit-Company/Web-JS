@@ -90,7 +90,7 @@ export interface LoggerOptions<T extends Record<string, unknown>, B extends Reco
 
 	/**
 	 * Headers to exclude from logging (case-insensitive).
-	 * Default: ["authorization", "cookie", "set-cookie"]
+	 * Default: ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"]
 	 */
 	excludeHeaders?: string[];
 
@@ -232,7 +232,7 @@ export function logger<T extends Record<string, unknown> = Record<string, unknow
 		logRequestBody = false,
 		logResponseBody = false,
 		maxBodyLength = 1000,
-		excludeHeaders = ["authorization", "cookie", "set-cookie"],
+		excludeHeaders = ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"],
 		excludePaths = ["/health", "/ping"],
 		excludeStatusCodes = [],
 		generateRequestId = defaultRequestIdGenerator,

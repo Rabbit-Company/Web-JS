@@ -85,10 +85,12 @@ console.log("Server running at http://localhost:3000");
 - [**Bearer Auth**](#bearer-auth) - JWT/API token authentication
 - [**Basic Auth**](#basic-auth) - HTTP Basic authentication
 - [**BurrowGate**](#burrowgate) - BurrowGate origin request verification and session assertion authentication
+- [**OIDC**](#oidc) - OpenID Connect single sign-on with Keycloak, Authentik, Entra ID and other providers
 
 ### 🛡️ Security
 
 - [**CORS**](#cors) - Cross-Origin Resource Sharing
+- [**CSRF**](#csrf) - Refuses form posts and other unsafe requests sent from other sites
 - [**Rate Limit**](#rate-limit) - Request rate limiting with multiple algorithms
 - [**IP Restriction**](#ip-restriction) - Limits access to resources based on the IP address
 
@@ -166,7 +168,7 @@ app.use(
 - `includeIp`: Include client IP address (default: varies by preset)
 - `includeUserAgent`: Include User-Agent header (default: varies by preset)
 - `includeHeaders`: Log request/response headers (default: false)
-- `excludeHeaders`: Headers to exclude from logging (default: ["authorization", "cookie"])
+- `excludeHeaders`: Headers to exclude from logging (default: ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"])
 - `logRequestBody`: Log request body (default: false)
 - `logResponseBody`: Log response body (default: false)
 - `maxBodyLength`: Maximum body length to log (default: 10000)
@@ -322,7 +324,7 @@ app.use(cache({ storage: new CustomStorage() }));
 
 #### Storage Backends:
 
-- **MemoryCache**: In-memory storage with automatic expiry
+- **MemoryCache**: In-memory storage with automatic expiry, holding up to 1000 entries by default (`new MemoryCache(5000)` for more)
 - **LRUCache**: Least Recently Used eviction when size limit reached
 - **RedisCache**: Distributed caching with Redis
 
@@ -338,6 +340,7 @@ app.use(cache({ storage: new CustomStorage() }));
 - `addCacheHeader`: Add X-Cache-Status header (default: true)
 - `cacheHeaderName`: Custom cache status header name (default: "x-cache-status")
 - `cachePrivate`: Cache private responses (default: false)
+- `cacheAuthenticated`: Also cache requests that carry Authorization or Cookie, and responses that set cookies (default: false). Without it those requests skip the cache, unless the header is listed in `varyHeaders`, which keeps one entry per value
 - `excludePaths`: Paths to exclude from caching
 - `includePaths`: Only cache these paths (if set)
 - `staleWhileRevalidate`: Serve stale content while revalidating (default: false)
@@ -355,7 +358,7 @@ app.use(cache({ storage: new CustomStorage() }));
 - Cache-Control header support
 - Vary header support for content negotiation
 - Pattern-based invalidation with Redis
-- Background revalidation for stale content
+- Background revalidation for stale content, by running the route again inside the server
 - Distributed caching with Redis backend
 - Memory efficient with configurable storage limits
 
@@ -787,6 +790,58 @@ app.use("/public/*", burrowgateSession({ client, optional: true }));
 - Successful introspections are cached for 5 seconds by default, so a logout or revocation can take that long to take effect
 - `accessMode` and `verified` on the origin result are informational: BurrowGate doesn't cover them with the signature
 
+### OIDC
+
+OpenID Connect single sign-on built on [`@rabbit-company/oidc`](https://www.npmjs.com/package/@rabbit-company/oidc). It returns three handlers to mount on routes of your choice, so they can sit behind other middleware such as a rate limit.
+
+```js
+import { oidc, OidcClient } from "@rabbit-company/web-middleware/oidc";
+
+const sso = oidc({
+	client: new OidcClient({
+		issuer: "https://id.example.com/realms/main",
+		clientId: "mail",
+		clientSecret: process.env.OIDC_CLIENT_SECRET,
+		redirectUri: "https://mail.example.com/auth/oidc/callback",
+	}),
+	secret: process.env.OIDC_COOKIE_SECRET,
+	onLogin: async (ctx, { identity, returnTo }) => {
+		const user = await users.findByIdentity(identity.issuer, identity.subject);
+		if (!user) return ctx.text("No account is linked to this sign-in", 403);
+		const session = await sessions.create(user.id, identity.sessionId);
+		return new Response(null, { status: 303, headers: { location: returnTo, "set-cookie": session.cookie } });
+	},
+	onLogout: async (ctx, { sessionId, subject }) => {
+		await sessions.endProviderSession(sessionId, subject);
+	},
+});
+
+app.get("/auth/oidc/login", sso.login);
+app.get("/auth/oidc/callback", sso.callback);
+app.post("/auth/oidc/logout", sso.logout);
+```
+
+Send users to `/auth/oidc/login?returnTo=/inbox`. Register the callback route as the redirect URI and the logout route as the back-channel logout URI at your provider.
+
+Mount the callback with POST as well when the client uses `responseMode: "form_post"`, as Sign in with Apple needs, and the login route with POST as well when it is registered as the provider's `initiate_login_uri`, so users can start from the provider's app launcher. Pushed authorization requests, `private_key_jwt` and token revocation are options of `OidcClient` and need nothing here.
+
+#### Options:
+
+- `client`: An `OidcClient`, or a function that returns one or `null` for the request context (for example per tenant). `null` answers 404
+- `secret`: At least 32 bytes. Seals the pending login cookie. Use the same value on every server instance
+- `onLogin`: Creates the session and returns the response. It gets the identity, the tokens, `returnTo` and the raw `callbackParams`. The pending login cookie is cleared for you
+- `onError`: Response for a failed login (default: plain text 400)
+- `onLogout`: Ends sessions for a verified back-channel logout. Without it the logout route answers 404
+- `loginOptions`: Extra authorization parameters per request, such as `prompt` or `loginHint`
+- `cookieName`: Name of the pending login cookie (default: `"oidc_login"`, with the `__Host-` prefix on https)
+- `returnToParam`: Query parameter of the login route (default: `"returnTo"`)
+
+#### Security Notes:
+
+- Link accounts by `identity.issuer` and `identity.subject`, never by email alone. Require `identity.emailVerified` when you link an existing account by email once
+- ID tokens are verified with Web Crypto. `none`, HMAC algorithms, short RSA keys and algorithms the provider does not advertise are refused
+- See the [`@rabbit-company/oidc` README](https://github.com/Rabbit-Company/OIDC-JS#readme) for every check and the `OidcClient` options
+
 ### CORS
 
 Configure Cross-Origin Resource Sharing.
@@ -825,6 +880,29 @@ app.use(
 - `maxAge`: Preflight cache duration in seconds
 - `preflightContinue`: Pass OPTIONS requests to next handler
 - `optionsSuccessStatus`: Status code for successful OPTIONS
+
+### CSRF
+
+Refuses unsafe requests (POST, PUT, PATCH, DELETE) that a browser sends from another site, using the `Sec-Fetch-Site` and `Origin` headers. Use it for any app that signs users in with cookies.
+
+```js
+import { csrf } from "@rabbit-company/web-middleware/csrf";
+
+app.use(csrf());
+
+// Behind a proxy that rewrites the Host header, or to allow another site of yours
+app.use(csrf({ origin: ["https://mail.example.com", "https://admin.example.com"] }));
+```
+
+Requests are allowed when `Sec-Fetch-Site` is `same-origin` or `none`, or when `Origin` is the request's own origin or a listed one. Clients that send neither header, such as curl or other servers, are allowed.
+
+#### Options:
+
+- `origin`: Other allowed origins (string, array, or validation function)
+- `safeMethods`: Methods that are never checked (default: ["GET", "HEAD", "OPTIONS"])
+- `message`: Response body for refused requests (default: "Cross-site request refused")
+- `statusCode`: Status code for refused requests (default: 403)
+- `skip`: Function to skip the check, such as for webhooks signed another way
 
 ### Rate Limit
 

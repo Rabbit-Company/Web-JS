@@ -201,6 +201,30 @@ describe("Logger Middleware", () => {
 			expect(headers["user-agent"]).toBe("test-agent");
 		});
 
+		it("hides credential headers by default", async () => {
+			const middleware = logger({ logger: mockLogger as any, includeHeaders: true });
+			const ctx = createMockContext({
+				headers: {
+					authorization: "Bearer secret",
+					"proxy-authorization": "Basic secret",
+					cookie: "session=abc123",
+					"x-api-key": "key",
+					"user-agent": "test-agent",
+				},
+			});
+			await middleware(
+				ctx,
+				mock(() => Promise.resolve(new Response("OK"))),
+			);
+
+			const headers = mockLogger.logs[0]!.metadata.request.headers;
+			expect(headers["authorization"]).toBeUndefined();
+			expect(headers["proxy-authorization"]).toBeUndefined();
+			expect(headers["cookie"]).toBeUndefined();
+			expect(headers["x-api-key"]).toBeUndefined();
+			expect(headers["user-agent"]).toBe("test-agent");
+		});
+
 		it("should log request body when enabled", async () => {
 			const requestBody = { username: "test", action: "login" };
 			const middleware = logger({

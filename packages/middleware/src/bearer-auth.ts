@@ -121,7 +121,7 @@ export function bearerAuth<T extends Record<string, unknown> = Record<string, un
 			// Set WWW-Authenticate header
 			let challenge = scheme;
 			if (realm) {
-				challenge += ` realm="${realm}"`;
+				challenge += ` realm=${quoteRealm(realm)}`;
 			}
 			ctx.header("WWW-Authenticate", challenge);
 			return ctx.json({ error: missingTokenMessage }, 401);
@@ -157,4 +157,14 @@ export function bearerAuth<T extends Record<string, unknown> = Record<string, un
 			return ctx.json({ error: invalidTokenMessage }, 500);
 		}
 	};
+}
+
+/**
+ * Quotes a realm for the WWW-Authenticate header, escaping quotes and backslashes and dropping control characters.
+ *
+ * @param realm - The realm name
+ * @returns The realm as a quoted string
+ */
+function quoteRealm(realm: string): string {
+	return `"${realm.replace(/[\x00-\x1f\x7f]/g, "").replace(/["\\]/g, "\\$&")}"`;
 }

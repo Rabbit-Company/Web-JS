@@ -384,3 +384,23 @@ describe("Rate Limit Middleware", () => {
 		expect(limiter.getSize()).toBe(0);
 	});
 });
+
+describe("Rate limit path variants", () => {
+	it("counts path variants that reach the same route together", async () => {
+		const app = new Web();
+		app.use(rateLimit({ max: 2, keyGenerator: () => "client", enableCleanup: false }));
+		app.post("/login", (ctx) => ctx.text("ok"));
+		app.get("/users/:id", (ctx) => ctx.text(ctx.params.id!));
+
+		const statuses: number[] = [];
+		for (const path of ["/login", "/login/", "//login", "/login//", "/%6Cogin"]) {
+			statuses.push((await app.handle(new Request(`http://localhost${path}`, { method: "POST" }))).status);
+		}
+		expect(statuses).toEqual([200, 200, 429, 429, 404]);
+
+		expect((await app.handle(new Request("http://localhost/users/1"))).status).toBe(200);
+		expect((await app.handle(new Request("http://localhost/users/%31"))).status).toBe(200);
+		expect((await app.handle(new Request("http://localhost/users/1/"))).status).toBe(429);
+		expect((await app.handle(new Request("http://localhost/users/2"))).status).toBe(200);
+	});
+});

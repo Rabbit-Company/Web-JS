@@ -432,13 +432,31 @@ function defaultKeyGenerator<T extends Record<string, unknown>, B extends Record
  * @internal
  */
 function defaultEndpointGenerator<T extends Record<string, unknown>, B extends Record<string, unknown>>(ctx: Context<T, B>): string {
+	let pathname: string;
 	try {
-		const url = new URL(ctx.req.url);
-		return `${ctx.req.method}:${url.pathname}`;
+		pathname = new URL(ctx.req.url).pathname;
 	} catch {
-		// Fallback if URL parsing fails
-		return `${ctx.req.method}:${ctx.req.url}`;
+		pathname = ctx.req.url;
 	}
+	return `${ctx.req.method}:${normalizePath(pathname)}`;
+}
+
+/**
+ * Normalizes a path the way the router reads it, so "/login/", "//login" and "/%6Cogin" share one limit with "/login".
+ *
+ * @param pathname - The request path
+ * @returns The path without empty segments and with each segment percent-decoded
+ *
+ * @internal
+ */
+function normalizePath(pathname: string): string {
+	const segments = pathname.split("/").filter(Boolean);
+	for (let i = 0; i < segments.length; i++) {
+		try {
+			segments[i] = decodeURIComponent(segments[i]!);
+		} catch {}
+	}
+	return "/" + segments.join("/");
 }
 
 /**

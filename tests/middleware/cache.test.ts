@@ -1511,16 +1511,13 @@ describe("Cache Middleware", () => {
 			});
 
 			try {
-				// First request
 				const res1 = await fetch(`http://localhost:${server.port}/test`);
-				expect(res1.headers.get("set-cookie")).toBeDefined();
+				expect(res1.headers.get("set-cookie")).toBe("session=abc123; HttpOnly");
 
-				// Cached response should not have Set-Cookie
 				const res2 = await fetch(`http://localhost:${server.port}/test`);
-				expect(res2.headers.get("x-cache-status")).toBe("HIT");
+				expect(res2.headers.get("x-cache-status")).toBe("MISS");
+				expect(res2.headers.get("set-cookie")).toBe("session=abc123; HttpOnly");
 				expect(res2.headers.get("x-custom")).toBe("value");
-				// Note: Set-Cookie might still appear due to response cloning
-				// but it shouldn't be stored in cache
 			} finally {
 				server.stop();
 			}
