@@ -14,7 +14,7 @@ export interface BearerAuthOptions<T extends Record<string, unknown>, B extends 
 	 * @param token - The bearer token from the Authorization header.
 	 * @param ctx - The request context object.
 	 * @returns A boolean, user object, or Promise resolving to either.
-	 *          - `false`: Token is invalid
+	 *          - `false`: Token is invalid (any other falsy value, such as `null` or `undefined`, is rejected too)
 	 *          - `true`: Token is valid (sets empty user object)
 	 *          - User object: Token is valid and user data is provided
 	 */
@@ -137,7 +137,8 @@ export function bearerAuth<T extends Record<string, unknown> = Record<string, un
 
 			const result = await validate(token, ctx);
 
-			if (result === false) {
+			// Fail closed: a validator that returns null or undefined on a lookup miss must not authenticate the request
+			if (!result) {
 				ctx.header("WWW-Authenticate", scheme);
 				return ctx.json({ error: invalidTokenMessage }, 401);
 			}

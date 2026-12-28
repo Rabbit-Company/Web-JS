@@ -2,6 +2,22 @@ import type { Context, Middleware } from "@rabbit-company/web";
 // Re-exported for compatibility with earlier releases; prefer importing these from "@rabbit-company/web"
 export type { Context, Middleware, Next } from "@rabbit-company/web";
 import { Logger, Levels, ConsoleTransport } from "@rabbit-company/logger";
+import { parseRequestUrl, testPattern } from "./internal/url.ts";
+
+/** Request headers that carry credentials, left out of the logs by default */
+const DEFAULT_EXCLUDED_HEADERS = [
+	"authorization",
+	"proxy-authorization",
+	"cookie",
+	"set-cookie",
+	"x-api-key",
+	"x-auth-token",
+	"x-access-token",
+	"x-csrf-token",
+	"x-burrowgate-session-assertion",
+	"x-burrowgate-signature",
+	"x-burrowgate-identity-signature",
+];
 
 /**
  * Options for configuring the logger middleware.
@@ -90,7 +106,8 @@ export interface LoggerOptions<T extends Record<string, unknown>, B extends Reco
 
 	/**
 	 * Headers to exclude from logging (case-insensitive).
-	 * Default: ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"]
+	 * Default: authorization, proxy-authorization, cookie, set-cookie, x-api-key, x-auth-token, x-access-token,
+	 * x-csrf-token and the BurrowGate session assertion and signature headers
 	 */
 	excludeHeaders?: string[];
 
@@ -232,7 +249,7 @@ export function logger<T extends Record<string, unknown> = Record<string, unknow
 		logRequestBody = false,
 		logResponseBody = false,
 		maxBodyLength = 1000,
-		excludeHeaders = ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"],
+		excludeHeaders = DEFAULT_EXCLUDED_HEADERS,
 		excludePaths = ["/health", "/ping"],
 		excludeStatusCodes = [],
 		generateRequestId = defaultRequestIdGenerator,
@@ -257,19 +274,19 @@ export function logger<T extends Record<string, unknown> = Record<string, unknow
 
 	return async (ctx: Context<T, B>, next) => {
 		// Check if request should be skipped
-		if (skip && skip(ctx)) {
+		if (skip && (await skip(ctx))) {
 			return next();
 		}
 
 		// Check if path should be excluded
-		const url = new URL(ctx.req.url);
+		const url = parseRequestUrl(ctx.req.url);
 		const pathname = url.pathname;
 
 		const shouldExcludePath = excludePaths.some((path) => {
 			if (typeof path === "string") {
 				return pathname === path;
 			}
-			return path.test(pathname);
+			return testPattern(path, pathname);
 		});
 
 		if (shouldExcludePath) {
@@ -470,7 +487,7 @@ function defaultRequestFormatter<T extends Record<string, unknown> = Record<stri
 	ctx: Context<T, B>,
 	requestId: string,
 ): string {
-	const url = new URL(ctx.req.url);
+	const url = parseRequestUrl(ctx.req.url);
 	return `${ctx.req.method} - ${ctx.clientIp} - ${url.pathname}${url.search}`;
 }
 
@@ -483,7 +500,7 @@ function defaultResponseFormatter<T extends Record<string, unknown> = Record<str
 	duration: number,
 	statusCode: number,
 ): string {
-	const url = new URL(ctx.req.url);
+	const url = parseRequestUrl(ctx.req.url);
 	return `${ctx.req.method} - ${ctx.clientIp} - ${url.pathname}${url.search} - ${statusCode} - ${duration}ms`;
 }
 
@@ -505,7 +522,7 @@ async function buildRequestMetadata<T extends Record<string, unknown>, B extends
 		normalizedExcludeHeaders: string[];
 	},
 ): Promise<Record<string, unknown>> {
-	const url = new URL(ctx.req.url);
+	const url = parseRequestUrl(ctx.req.url);
 
 	const metadata: Record<string, unknown> = {
 		...baseMetadata,

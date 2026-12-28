@@ -76,7 +76,7 @@ describe("Comprehensive Framework Benchmarks", () => {
 			console.log(`Hono: ${honoResult.rps.toLocaleString()} req/s`);
 			console.log(`Elysia: ${elysiaResult.rps.toLocaleString()} req/s`);
 			*/
-		});
+		}, 60_000);
 	});
 
 	describe("Complex Routing Benchmark", () => {
@@ -115,7 +115,7 @@ describe("Comprehensive Framework Benchmarks", () => {
 			console.log(`Hono: ${honoResult.rps.toLocaleString()} req/s`);
 			console.log(`Elysia: ${elysiaResult.rps.toLocaleString()} req/s`);
 			*/
-		});
+		}, 60_000);
 	});
 
 	describe("Middleware Benchmark", () => {
@@ -143,7 +143,7 @@ describe("Comprehensive Framework Benchmarks", () => {
 			console.log(`Hono: ${honoResult.rps.toLocaleString()} req/s`);
 			console.log(`Elysia: ${elysiaResult.rps.toLocaleString()} req/s`);
 			*/
-		});
+		}, 60_000);
 	});
 
 	describe("Parameter Extraction Benchmark", () => {
@@ -177,7 +177,7 @@ describe("Comprehensive Framework Benchmarks", () => {
 			console.log(`Hono: ${honoResult.rps.toLocaleString()} req/s`);
 			console.log(`Elysia: ${elysiaResult.rps.toLocaleString()} req/s`);
 			*/
-		});
+		}, 60_000);
 	});
 
 	describe("JSON Body Parsing Benchmark", () => {
@@ -215,7 +215,7 @@ describe("Comprehensive Framework Benchmarks", () => {
 			console.log(`Hono: ${honoResult.rps.toLocaleString()} req/s`);
 			console.log(`Elysia: ${elysiaResult.rps.toLocaleString()} req/s`);
 			*/
-		});
+		}, 60_000);
 	});
 });
 

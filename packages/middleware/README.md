@@ -168,7 +168,7 @@ app.use(
 - `includeIp`: Include client IP address (default: varies by preset)
 - `includeUserAgent`: Include User-Agent header (default: varies by preset)
 - `includeHeaders`: Log request/response headers (default: false)
-- `excludeHeaders`: Headers to exclude from logging (default: ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"])
+- `excludeHeaders`: Headers to exclude from logging (default: "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token", "x-access-token", "x-csrf-token" and the BurrowGate session assertion and signature headers). Setting it replaces the default list
 - `logRequestBody`: Log request body (default: false)
 - `logResponseBody`: Log response body (default: false)
 - `maxBodyLength`: Maximum body length to log (default: 10000)
@@ -340,7 +340,7 @@ app.use(cache({ storage: new CustomStorage() }));
 - `addCacheHeader`: Add X-Cache-Status header (default: true)
 - `cacheHeaderName`: Custom cache status header name (default: "x-cache-status")
 - `cachePrivate`: Cache private responses (default: false)
-- `cacheAuthenticated`: Also cache requests that carry Authorization or Cookie, and responses that set cookies (default: false). Without it those requests skip the cache, unless the header is listed in `varyHeaders`, which keeps one entry per value
+- `cacheAuthenticated`: Also cache requests that carry `Authorization`, `Cookie`, `X-Api-Key`, `X-Auth-Token`, `X-Access-Token` or a BurrowGate user header, and responses that set cookies (default: false). If your app identifies users by another header, add it to `varyHeaders`. Without it those requests skip the cache, unless the header is listed in `varyHeaders`, which keeps one entry per value
 - `excludePaths`: Paths to exclude from caching
 - `includePaths`: Only cache these paths (if set)
 - `staleWhileRevalidate`: Serve stale content while revalidating (default: false)
@@ -349,6 +349,7 @@ app.use(cache({ storage: new CustomStorage() }));
 - `generateETags`: Whether to generate ETags for responses (default: true)
 - `shouldGenerateETag`: Function to determine if ETag should be generated for a specific response (default: Smart function that skips large files and certain content types)
 - `maxETagBodySize`: Maximum body size in bytes for ETag generation (default: 1048576)
+- `maxBodySize`: Maximum body size in bytes of a response to store; larger responses are sent without being cached (default: 1048576). The storages count entries, not bytes, so this is what bounds their memory. Raise it for routes with larger responses, or pass `Infinity` for no limit
 - `skipETagContentTypes`: Content types to skip ETag generation for (default: ['image/', 'video/', 'audio/', 'application/octet-stream', 'application/zip', 'application/pdf'])
 
 #### Features:
@@ -357,6 +358,7 @@ app.use(cache({ storage: new CustomStorage() }));
 - Stale-while-revalidate for better performance
 - Cache-Control header support
 - Vary header support for content negotiation
+- Parts of a response (`206 Partial Content`, sent for a `Range` request) are never stored
 - Pattern-based invalidation with Redis
 - Background revalidation for stale content, by running the route again inside the server
 - Distributed caching with Redis backend
@@ -547,7 +549,7 @@ app.get("/api/profile", bearerAuth({ validate }), (ctx) => {
 
 #### Options:
 
-- `validate`: Function to verify token validity (required)
+- `validate`: Function to verify token validity (required). Return `true` or a user object to accept the token; `false` or any other falsy value rejects it with 401
 - `scheme`: Authentication scheme for WWW-Authenticate header (default: "Bearer")
 - `realm`: Optional realm for WWW-Authenticate header
 - `contextKey`: Where to store user data in context (default: "user")
@@ -876,10 +878,12 @@ app.use(
 - `allowMethods`: HTTP methods to allow (default: common methods)
 - `allowHeaders`: Headers that can be sent by the client
 - `exposeHeaders`: Headers exposed to the client's JavaScript
-- `credentials`: Allow cookies/auth (requires specific origin, not \*)
+- `credentials`: Allow cookies/auth. **Always set `origin` with it:** without one, or with `"*"`, every website is allowed to make signed-in requests and read the responses
 - `maxAge`: Preflight cache duration in seconds
 - `preflightContinue`: Pass OPTIONS requests to next handler
 - `optionsSuccessStatus`: Status code for successful OPTIONS
+
+Responses can be cached safely: with `origin: "*"` (and no `credentials`) every response carries `Access-Control-Allow-Origin: *`, also for requests without an `Origin` header. With any other `origin` every response carries `Vary: Origin`.
 
 ### CSRF
 
@@ -893,6 +897,8 @@ app.use(csrf());
 // Behind a proxy that rewrites the Host header, or to allow another site of yours
 app.use(csrf({ origin: ["https://mail.example.com", "https://admin.example.com"] }));
 ```
+
+WebSocket upgrades are checked too, although they are GET requests: browsers send cookies with them and don't apply CORS. Browsers that leave `Sec-Fetch-Site` out of the handshake are allowed when `Origin` has the same host as the request.
 
 Requests are allowed when `Sec-Fetch-Site` is `same-origin` or `none`, or when `Origin` is the request's own origin or a listed one. Clients that send neither header, such as curl or other servers, are allowed.
 
@@ -958,7 +964,7 @@ app.post(
 	}),
 );
 
-// Same limits for several route groups. Each method + path keeps its own counter;
+// Same limits for several route groups. Each method + route pattern keeps its own counter;
 // pass endpointGenerator: () => "api" to share one budget across all of them instead
 const apiLimiter = createRateLimiter({
 	algorithm: Algorithm.SLIDING_WINDOW,
@@ -1047,7 +1053,7 @@ console.log(`Active rate limits: ${limiter.getSize()}`);
 - `statusCode`: HTTP status (default: 429)
 - `headers`: Include RateLimit-\* headers
 - `keyGenerator`: Custom key generation function
-- `endpointGenerator`: Group endpoints for shared limits
+- `endpointGenerator`: Group endpoints for shared limits (default: method and matched route pattern, so `/verify/1` and `/verify/2` share the limit of `/verify/:code`, every path below a `/*` route shares one limit, and so do all requests that match no route)
 - `skip`: Conditionally skip rate limiting
 - `rateLimiter`: Use shared limiter instance
 
@@ -1146,7 +1152,7 @@ if (process.env.NODE_ENV === "development") {
 #### Options:
 
 - `trustProxy`: Enable proxy header parsing (default: false)
-- `trustedProxies`: List of trusted proxy IPs/CIDR ranges
+- `trustedProxies`: List of trusted proxy IPs/CIDR ranges. Headers are only trusted on connections from these addresses, which needs the connection's IP: serve the app with `listen()`, `handleBun`, `handleDeno` or `handleNode`. With plain `app.handle` that IP is unknown and the headers are ignored
 - `trustedHeaders`: Headers to check in order (default: ["x-forwarded-for", "x-real-ip"])
 - `maxProxyChain`: Maximum number of X-Forwarded-For entries read from the right (default: 5)
 - `skipForwardedFor`: Rightmost X-Forwarded-For entries to pass over first, for proxies that append their own address after the client's (default: 0, `gcp` preset: 1)
@@ -1283,7 +1289,7 @@ app.use(ipRestriction({
 #### Options:
 
 - `mode`: Operation mode - "whitelist" (allow only listed) or "blacklist" (block listed)
-- `ips`: Array of IP addresses or CIDR ranges (supports IPv4 and IPv6)
+- `ips`: Array of IP addresses or CIDR ranges (supports IPv4 and IPv6). An entry that is not a valid address or range is ignored with a warning
 - `message`: Custom denial message - string or function(ip)
 - `statusCode`: HTTP status when denied (default: 403)
 - `skip`: Function to conditionally skip restrictions

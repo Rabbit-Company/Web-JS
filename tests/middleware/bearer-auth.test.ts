@@ -712,3 +712,25 @@ describe("Bearer auth realm quoting", () => {
 		expect(res.headers.get("www-authenticate")).toBe('Bearer realm="API \\"v1\\""');
 	});
 });
+
+describe("Bearer auth fails closed", () => {
+	for (const value of [false, null, undefined, 0, "", NaN]) {
+		for (const mode of ["sync", "async"]) {
+			it(`rejects the token when the ${mode} validator returns ${value === "" ? "an empty string" : String(value)}`, async () => {
+				let handlerCalled = false;
+				const app = new Web();
+				app.use(bearerAuth({ validate: (() => (mode === "async" ? Promise.resolve(value) : value)) as any }));
+				app.get("/", (ctx) => {
+					handlerCalled = true;
+					return ctx.text("ok");
+				});
+
+				const res = await app.handle(mockRequest("/", "GET", { Authorization: "Bearer unknown-token" }));
+				expect(res.status).toBe(401);
+				expect(res.headers.get("WWW-Authenticate")).toBe("Bearer");
+				expect(await res.json()).toEqual({ error: "Invalid or expired token" });
+				expect(handlerCalled).toBe(false);
+			});
+		}
+	}
+});

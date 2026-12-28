@@ -125,3 +125,23 @@ export function expandIpv6(ip: string): string {
 	// Join back together
 	return groups.join("").toLowerCase();
 }
+
+/**
+ * Returns the address to count a client by. IPv6 clients usually get a whole /64 network and can use a new address
+ * for every request, so they are counted by that network. IPv4 addresses, also IPv4-mapped ones, are kept.
+ *
+ * @param ip - The client IP address
+ * @returns The IPv4 address, the IPv6 /64 network, or the value itself when it is not an IP address
+ */
+export function clientNetwork(ip: string): string {
+	if (!ip.includes(":")) return ip;
+
+	const hex = expandIpv6(ip);
+	if (!/^[0-9a-f]{32}$/.test(hex)) return ip;
+
+	if (hex.startsWith("00000000000000000000ffff")) {
+		const value = parseInt(hex.slice(24), 16);
+		return [value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255].join(".");
+	}
+	return `${hex.slice(0, 16).match(/.{4}/g)!.join(":")}::/64`;
+}

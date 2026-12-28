@@ -74,25 +74,24 @@ export function cors<T extends Record<string, unknown> = Record<string, unknown>
 	options: CorsOptions = {},
 ): Middleware<T, B> {
 	const opts = { ...defaults, ...options };
+	const isWildcard = opts.origin === "*" && !opts.credentials;
 
 	return async (ctx: Context<T, B>, next) => {
 		const requestOrigin = ctx.req.headers.get("Origin");
 
-		// Non-CORS request
-		if (!requestOrigin) {
-			return next();
+		// A cache may store the response to a request without an Origin header and serve it to a cross-origin one.
+		// So every response either allows all origins, or says that it depends on the Origin header
+		if (isWildcard) {
+			ctx.header("Access-Control-Allow-Origin", "*");
+		} else {
+			appendVary(ctx, "Origin");
 		}
 
-		const isAllowed = await checkOrigin(requestOrigin, opts.origin);
+		const isAllowed = isWildcard || (requestOrigin !== null && requestOrigin !== "" && (await checkOrigin(requestOrigin, opts.origin)));
 
 		if (isAllowed) {
-			const isWildcard = opts.origin === "*" && !opts.credentials;
-
-			if (isWildcard) {
-				ctx.header("Access-Control-Allow-Origin", "*");
-			} else {
-				ctx.header("Access-Control-Allow-Origin", requestOrigin);
-				appendVary(ctx, "Origin");
+			if (!isWildcard) {
+				ctx.header("Access-Control-Allow-Origin", requestOrigin!);
 			}
 
 			if (opts.credentials) {
@@ -102,6 +101,11 @@ export function cors<T extends Record<string, unknown> = Record<string, unknown>
 			if (opts.exposeHeaders?.length) {
 				ctx.header("Access-Control-Expose-Headers", opts.exposeHeaders.join(", "));
 			}
+		}
+
+		// Non-CORS request
+		if (!requestOrigin) {
+			return next();
 		}
 
 		// Preflight request

@@ -256,7 +256,15 @@ function secureExtractClientIp<T extends Record<string, unknown>, B extends Reco
 	}
 
 	// 2. Verify the request comes from a trusted proxy (if configured)
-	if (config.trustedProxies.length > 0 && ctx.clientIp) {
+	if (config.trustedProxies.length > 0) {
+		// Without the IP of the connection there is nothing to check the proxy by, and anyone could send the headers
+		if (!ctx.clientIp) {
+			if (config.logWarnings) {
+				console.warn("[ipExtract] The connection IP is unknown, so forwarding headers are not trusted. Serve the app with listen() or a runtime handler");
+			}
+			return undefined;
+		}
+
 		if (!isIpTrusted(ctx.clientIp, config.trustedProxies)) {
 			// Request didn't come from trusted proxy, use direct IP
 			if (config.logWarnings) {

@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/web",
-	"version": "0.23.0",
+	"version": "0.24.0",
 	"description": "High-performance web framework",
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
@@ -50,7 +50,6 @@
 		"middleware"
 	],
 	"devDependencies": {
-		"@types/bun": "latest",
-		"typescript": "^7.1.2"
+		"@types/bun": "latest"
 	}
 }

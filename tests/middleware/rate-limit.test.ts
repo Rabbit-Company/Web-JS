@@ -396,11 +396,13 @@ describe("Rate limit path variants", () => {
 		for (const path of ["/login", "/login/", "//login", "/login//", "/%6Cogin"]) {
 			statuses.push((await app.handle(new Request(`http://localhost${path}`, { method: "POST" }))).status);
 		}
-		expect(statuses).toEqual([200, 200, 429, 429, 404]);
+		// The percent-encoded spelling names the same route, so it is counted with it
+		expect(statuses).toEqual([200, 200, 429, 429, 429]);
 
 		expect((await app.handle(new Request("http://localhost/users/1"))).status).toBe(200);
 		expect((await app.handle(new Request("http://localhost/users/%31"))).status).toBe(200);
 		expect((await app.handle(new Request("http://localhost/users/1/"))).status).toBe(429);
-		expect((await app.handle(new Request("http://localhost/users/2"))).status).toBe(200);
+		// Other values of a parameter share the limit of the route pattern
+		expect((await app.handle(new Request("http://localhost/users/2"))).status).toBe(429);
 	});
 });

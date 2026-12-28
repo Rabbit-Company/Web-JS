@@ -1,12 +1,8 @@
 import fs from "fs/promises";
-import { dirname, join } from "path";
+import { join } from "path";
 import { Logger } from "@rabbit-company/logger";
 
 const logger = new Logger();
-
-// Located through package.json because TypeScript 7 doesn't export its bin entry
-const typescriptPackage = Bun.resolveSync("typescript/package.json", import.meta.dir);
-const tsc = join(dirname(typescriptPackage), (await Bun.file(typescriptPackage).json()).bin.tsc);
 
 // Clean up old build artifacts
 await fs.rm("./dist", { recursive: true, force: true });
@@ -14,19 +10,38 @@ await fs.rm("./packages/core/dist", { recursive: true, force: true });
 await fs.rm("./packages/middleware/dist", { recursive: true, force: true });
 
 /**
- * Emits type declarations with tsc using the package's tsconfig.build.json.
+ * Type checks a package and writes its type declarations, using the package's tsconfig.build.json.
+ * Bun does both, so the typescript package is not needed. Only the declarations of this build are kept,
+ * which leaves the JavaScript of the other builds as it is.
  */
-async function buildTypes(packageName: string): Promise<boolean> {
+async function buildTypes(packageName: string, entrypoints: string[]): Promise<boolean> {
 	logger.info(`Generating ${packageName} type declarations...`);
 
-	const proc = Bun.spawn([process.execPath, tsc, "-p", `./packages/${packageName}/tsconfig.build.json`], {
-		stdout: "inherit",
-		stderr: "inherit",
+	const build = await Bun.build({
+		entrypoints,
+		root: `./packages/${packageName}/src`,
+		target: "node",
+		format: "esm",
+		packages: "external",
+		dts: true,
+		tsconfig: `./packages/${packageName}/tsconfig.build.json`,
+		throw: false,
 	});
 
-	if ((await proc.exited) !== 0) {
+	if (!build.success) {
+		for (const log of build.logs) {
+			if (log.level !== "error") continue;
+			const position = log.position ? `${log.position.file}:${log.position.line}:${log.position.column} - ` : "";
+			logger.error(position + log.message);
+		}
 		logger.error(`Type declarations failed for ${packageName}`);
 		return false;
+	}
+
+	for (const output of build.outputs) {
+		if (output.kind === "declaration") {
+			await Bun.write(join(`./packages/${packageName}/dist`, output.path), output);
+		}
 	}
 
 	return true;
@@ -70,7 +85,7 @@ async function buildCore() {
 			return false;
 		}
 
-		if (!(await buildTypes("core"))) return false;
+		if (!(await buildTypes("core", [`${srcPath}/index.ts`]))) return false;
 
 		logger.info("core package built successfully");
 		return true;
@@ -88,26 +103,25 @@ async function buildAllMiddleware() {
 
 	try {
 		// Build each middleware individually for tree-shaking
-		const files = await fs.readdir(`${middlewarePath}/`);
+		const files = (await fs.readdir(`${middlewarePath}/`)).filter((file) => file.endsWith(".ts") && file !== "index.ts");
 		for (const file of files) {
-			if (file.endsWith(".ts") && file !== "index.ts") {
-				const build = await Bun.build({
-					entrypoints: [`${middlewarePath}/${file}`],
-					outdir: `${distPath}`,
-					target: "node",
-					format: "esm",
-					external: ["@rabbit-company/oidc"],
-				});
+			const build = await Bun.build({
+				entrypoints: [`${middlewarePath}/${file}`],
+				outdir: `${distPath}`,
+				target: "node",
+				format: "esm",
+				external: ["@rabbit-company/oidc"],
+			});
 
-				if (!build.success) {
-					logger.error(`Build failed for middleware ${file}:`, build.logs);
-					return false;
-				}
+			if (!build.success) {
+				logger.error(`Build failed for middleware ${file}:`, build.logs);
+				return false;
 			}
 		}
 
 		// Middleware declarations import core's types, so core must be built first
-		if (!(await buildTypes("middleware"))) return false;
+		const entrypoints = files.map((file) => `${middlewarePath}/${file}`);
+		if (!(await buildTypes("middleware", entrypoints))) return false;
 
 		logger.info("Individual middleware files built successfully");
 		return true;

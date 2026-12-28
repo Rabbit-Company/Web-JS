@@ -1,7 +1,9 @@
 import type { Context, Middleware } from "@rabbit-company/web";
 // Re-exported for compatibility with earlier releases; prefer importing these from "@rabbit-company/web"
 export type { Context, Middleware, Next } from "@rabbit-company/web";
+import { Buffer } from "node:buffer";
 import { createHash, getHashes } from "node:crypto";
+import { normalizePath, parseRequestUrl, testPattern } from "./internal/url.ts";
 
 /**
  * Cache storage interface that all cache backends must implement.
@@ -66,6 +68,10 @@ export interface CacheEntry {
 	headers: Record<string, string>;
 	/** Response body as string */
 	body: string;
+	/** Set to "base64" when the body is binary data that can't be stored as text */
+	encoding?: "base64";
+	/** Request header values the response was made for, for headers in its Vary header that are not in the cache key */
+	vary?: Record<string, string | null>;
 	/** Timestamp when the entry was cached */
 	timestamp: number;
 	/** ETag value for conditional requests */
@@ -165,8 +171,8 @@ export interface CacheConfig {
 	cachePrivate?: boolean;
 
 	/**
-	 * Whether to also use the cache for requests that carry an Authorization or Cookie header,
-	 * and to store responses that set cookies. Those responses are usually different for every user,
+	 * Whether to also use the cache for requests that carry an Authorization, Cookie, X-Api-Key, X-Auth-Token,
+	 * X-Access-Token or BurrowGate user header, and to store responses that set cookies. Those responses are usually different for every user,
 	 * so by default such requests skip the cache, unless that header is listed in `varyHeaders`
 	 * (which keeps a separate entry for each value). Enable only when the response is the same for everyone.
 	 * @default false
@@ -221,6 +227,14 @@ export interface CacheConfig {
 	 * @default 1048576 (1MB)
 	 */
 	maxETagBodySize?: number;
+
+	/**
+	 * Maximum body size of a response to store (in bytes). Larger responses are sent without being cached.
+	 * The storage counts entries, not bytes, so this is what bounds its memory: every new query string is
+	 * a new entry with the default key. Use Infinity for no limit.
+	 * @default 1048576 (1MB)
+	 */
+	maxBodySize?: number;
 
 	/**
 	 * Content types to skip ETag generation for
@@ -322,12 +336,25 @@ export class MemoryCache implements CacheStorage {
 
 		// Set cleanup timer for the delete time
 		if (deleteAt) {
-			const deleteIn = deleteAt - Date.now();
-			const timer = setTimeout(() => {
-				this.delete(key);
-			}, deleteIn);
-			this.timers.set(key, timer);
+			this.scheduleDelete(key, deleteAt);
 		}
+	}
+
+	/**
+	 * Deletes an entry once its time has come. A timer can't wait longer than about 24.8 days and would fire at once
+	 * when asked to, which dropped responses with a long max-age right after they were stored.
+	 * @param {string} key - The cache key
+	 * @param {number} deleteAt - When to delete the entry, in milliseconds since the epoch
+	 */
+	private scheduleDelete(key: string, deleteAt: number): void {
+		const timer = setTimeout(
+			() => {
+				if (Date.now() >= deleteAt) this.delete(key);
+				else this.scheduleDelete(key, deleteAt);
+			},
+			Math.min(deleteAt - Date.now(), MAX_TIMER_DELAY),
+		);
+		this.timers.set(key, timer);
 	}
 
 	/**
@@ -518,6 +545,12 @@ export class LRUCache implements CacheStorage {
 	}
 }
 
+/** The longest delay a timer accepts, in milliseconds */
+const MAX_TIMER_DELAY = 2 ** 31 - 1;
+
+/** Statuses of responses that can't have a body */
+const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
+
 /**
  * Cache control directives type
  */
@@ -578,7 +611,7 @@ function getTTLFromCacheControl(cacheControl: CacheControlDirectives): number | 
  * @returns {Promise<string>} The generated ETag
  * @throws {Error} If the hash algorithm is not supported
  */
-async function generateETag(body: string, algorithm: string): Promise<string> {
+async function generateETag(body: Uint8Array, algorithm: string): Promise<string> {
 	try {
 		return createHash(algorithm).update(body).digest("hex");
 	} catch (error) {
@@ -596,18 +629,123 @@ function isHashAlgorithmAvailable(algorithm: string): boolean {
 }
 
 /**
+ * Request headers that say who is asking. Responses to such requests are usually different for every user.
+ */
+const IDENTITY_HEADERS = [
+	"authorization",
+	"cookie",
+	"x-api-key",
+	"x-auth-token",
+	"x-access-token",
+	"x-burrowgate-session-assertion",
+	"x-burrowgate-authenticated-user",
+];
+
+/**
+ * Lists the request headers a response depends on that are not already part of the cache key.
+ * @internal
+ */
+function unkeyedVary(vary: string | null | undefined, keyed: Set<string>): string[] {
+	if (!vary) return [];
+	return vary
+		.split(",")
+		.map((name) => name.trim().toLowerCase())
+		.filter((name) => name !== "" && !keyed.has(name));
+}
+
+/**
+ * Checks that a cached response was made for the same values of the headers in its Vary header.
+ * @internal
+ */
+function matchesVary(entry: CacheEntry, headers: Headers, keyed: Set<string>): boolean {
+	const vary = storedHeader(entry.headers, "vary");
+	return vary === undefined || unkeyedVary(vary, keyed).every((name) => entry.vary?.[name] === headers.get(name));
+}
+
+/**
+ * Reads a header of a cache entry. Entries stored by this middleware have lowercase names, others may not.
+ * @internal
+ */
+function storedHeader(headers: Record<string, string>, name: string): string | undefined {
+	const value = headers[name];
+	if (value !== undefined) return value;
+
+	for (const key in headers) {
+		if (key.toLowerCase() === name) return headers[key];
+	}
+	return undefined;
+}
+
+/**
+ * Reads a response body up to a size limit, so a large or endless body is never held in memory as a whole.
+ *
+ * @param response - The response to read, usually a clone
+ * @param limit - The largest size to read, in bytes
+ * @returns The body, or null when it is larger than the limit
+ * @internal
+ */
+async function readBody(response: Response, limit: number): Promise<Uint8Array<ArrayBuffer> | null> {
+	if (!response.body) return new Uint8Array(0);
+
+	const reader = response.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	while (true) {
+		const { done, value } = await reader.read();
+		if (done) break;
+
+		size += value.byteLength;
+		if (size > limit) {
+			reader.cancel().catch(() => {});
+			return null;
+		}
+		chunks.push(value);
+	}
+
+	const body = new Uint8Array(size);
+	let offset = 0;
+	for (const chunk of chunks) {
+		body.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return body;
+}
+
+/** Decodes UTF-8 and throws on bytes that are not valid UTF-8 */
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Turns a body into text for the cache. Bodies that are not valid UTF-8, such as images, are kept as base64.
+ * @internal
+ */
+function encodeBody(bytes: Uint8Array): Pick<CacheEntry, "body" | "encoding"> {
+	try {
+		return { body: UTF8_DECODER.decode(bytes) };
+	} catch {
+		return { body: Buffer.from(bytes).toString("base64"), encoding: "base64" };
+	}
+}
+
+/**
+ * Restores the body of a cache entry.
+ * @internal
+ */
+function decodeBody(entry: CacheEntry): string | Uint8Array<ArrayBuffer> {
+	return entry.encoding === "base64" ? new Uint8Array(Buffer.from(entry.body, "base64")) : entry.body;
+}
+
+/**
  * Check if path matches any pattern in the list
  * @param {string} path - The path to match
  * @param {(string | RegExp)[]} patterns - Array of patterns
  * @returns {boolean} True if matches any pattern
  */
 function matchesPath(path: string, patterns: (string | RegExp)[]): boolean {
-	return patterns.some((pattern) => {
-		if (typeof pattern === "string") {
-			return path === pattern || path.startsWith(pattern);
-		}
-		return pattern.test(path);
-	});
+	// "//api/private" and "/api/%70rivate" can reach the same route as "/api/private"
+	const normalized = normalizePath(path);
+	const spellings = normalized === path ? [path] : [path, normalized];
+
+	return patterns.some((pattern) => spellings.some((value) => (typeof pattern === "string" ? value.startsWith(pattern) : testPattern(pattern, value))));
 }
 
 /**
@@ -725,6 +863,7 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 		generateETags: true,
 		shouldGenerateETag: (ctx: Context<any>, res: Response) => defaultShouldGenerateETag(ctx, res, options.maxETagBodySize, options.skipETagContentTypes),
 		maxETagBodySize: 1048576, // 1MB
+		maxBodySize: 1048576, // 1MB
 		skipETagContentTypes: ["image/", "video/", "audio/", "application/octet-stream", "application/zip", "application/pdf", "application/x-", "font/"],
 		...config,
 	};
@@ -759,9 +898,16 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 	 * @param {string} key - Cache key
 	 * @param {Response} response - Response to cache
 	 * @param {CacheControlDirectives} [cacheControl] - Parsed cache control
+	 * @param {Uint8Array} [knownBody] - The body of the response, when it was read already
 	 * @returns {Promise<void>}
 	 */
-	async function storeCachedResponse(key: string, response: Response, cacheControl?: CacheControlDirectives): Promise<void> {
+	async function storeCachedResponse(
+		ctx: Context<any, any>,
+		key: string,
+		response: Response,
+		cacheControl?: CacheControlDirectives,
+		knownBody?: Uint8Array<ArrayBuffer>,
+	): Promise<void> {
 		// Check if response is cacheable
 		if (options.respectCacheControl) {
 			const cc = cacheControl || parseCacheControl(response.headers.get("cache-control"));
@@ -777,10 +923,18 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 			return;
 		}
 
-		// Clone response to read body
-		const cloned = response.clone();
-		const body = await cloned.text();
+		// A part of a response, sent for a Range request, must not be served to those who ask for the whole
+		if (response.status === 206 || response.headers.has("content-range")) {
+			return;
+		}
 
+		const vary = unkeyedVary(response.headers.get("vary"), keyedHeaders);
+		if (vary.includes("*")) {
+			return;
+		}
+
+		// Read everything from the headers before the first await. The response is returned to outer middleware
+		// in the meantime, and headers they add (they run on cache hits as well) must not end up in the entry.
 		const etag = response.headers.get("etag") || undefined;
 
 		// Extract headers
@@ -792,19 +946,30 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 			}
 		});
 
+		// Read the body from a clone, unless it was read already or is larger than what may be stored
+		if (Number(response.headers.get("content-length")) > options.maxBodySize) {
+			return;
+		}
+		const bytes = knownBody ?? (await readBody(response.clone(), options.maxBodySize));
+		if (bytes === null || bytes.byteLength > options.maxBodySize) {
+			return;
+		}
+		const body = encodeBody(bytes);
+
 		// Create cache entry
 		const entry: CacheEntry = {
 			status: response.status,
 			headers,
-			body,
+			...body,
 			timestamp: Date.now(),
 			etag,
+			...(vary.length > 0 ? { vary: Object.fromEntries(vary.map((name) => [name, ctx.req.headers.get(name)])) } : {}),
 		};
 
 		// Calculate TTL
 		let ttl = options.ttl;
 		if (options.respectCacheControl) {
-			const cc = cacheControl || parseCacheControl(response.headers.get("cache-control"));
+			const cc = cacheControl || parseCacheControl(headers["cache-control"] ?? null);
 			const ccTTL = getTTLFromCacheControl(cc);
 			if (ccTTL !== null) {
 				ttl = ccTTL;
@@ -827,22 +992,17 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 			return next();
 		}
 
-		// Check path filters
-		const url = new URL(ctx.req.url);
-		const path = url.pathname;
+		// Check path filters, which is the only use of the parsed URL
+		if (options.excludePaths.length > 0 || options.includePaths) {
+			const path = parseRequestUrl(ctx.req.url).pathname;
 
-		if (options.excludePaths.length > 0 && matchesPath(path, options.excludePaths)) {
-			return next();
-		}
+			if (options.excludePaths.length > 0 && matchesPath(path, options.excludePaths)) {
+				return next();
+			}
 
-		if (options.includePaths && !matchesPath(path, options.includePaths)) {
-			return next();
-		}
-
-		// Check if this is a background revalidation request
-		const isBypass = ctx.req.headers.get("x-cache-bypass") === "revalidation";
-		if (isBypass) {
-			return next();
+			if (options.includePaths && !matchesPath(path, options.includePaths)) {
+				return next();
+			}
 		}
 
 		// WebSocket upgrades must reach the upgrade, never a cached HTTP response
@@ -850,10 +1010,7 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 			return next();
 		}
 
-		if (
-			!options.cacheAuthenticated &&
-			((ctx.req.headers.has("authorization") && !keyedHeaders.has("authorization")) || (ctx.req.headers.has("cookie") && !keyedHeaders.has("cookie")))
-		) {
+		if (!options.cacheAuthenticated && IDENTITY_HEADERS.some((header) => ctx.req.headers.has(header) && !keyedHeaders.has(header))) {
 			return next();
 		}
 
@@ -866,11 +1023,13 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 			for (const header of options.varyHeaders) {
 				const value = ctx.req.headers.get(header);
 				if (value) {
-					varyParts.push(`${header}:${value}`);
+					varyParts.push(header, value);
 				}
 			}
 			if (varyParts.length > 0) {
-				cacheKey += `?vary=${varyParts.join(",")}`;
+				// Follows a "?" so storages that look up entries by path can cut it off like a query string.
+				// URLs have no spaces, so a real query can't be made to look like this part of the key.
+				cacheKey += `? vary=${JSON.stringify(varyParts)}`;
 			}
 		}
 
@@ -881,6 +1040,11 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 		} catch (error) {
 			// Log error but continue without cache
 			console.error("Cache storage get error:", error);
+		}
+
+		// The response was made for other values of the headers it depends on, such as another Origin
+		if (cached && !matchesVary(cached, ctx.req.headers, keyedHeaders)) {
+			cached = null;
 		}
 
 		// Handle conditional requests
@@ -940,7 +1104,7 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 						try {
 							const fresh = await next();
 							if (fresh instanceof Response && fresh.ok && options.shouldCache(ctx, fresh)) {
-								await storeCachedResponse(cacheKey, fresh);
+								await storeCachedResponse(ctx, cacheKey, fresh);
 							}
 						} catch {
 						} finally {
@@ -953,7 +1117,7 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 					else setTimeout(revalidate, 0);
 				}
 
-				const response = new Response(cached.body, {
+				const response = new Response(NULL_BODY_STATUS.has(cached.status) ? null : decodeBody(cached), {
 					status: cached.status,
 					headers,
 				});
@@ -974,13 +1138,12 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 			// Check if we should cache this response
 			if (options.shouldCache(ctx, response)) {
 				// Check if we should generate ETag
-				if (options.generateETags && options.shouldGenerateETag && options.shouldGenerateETag(ctx, response)) {
-					// Clone response to read body for ETag generation
-					const cloned = response.clone();
-					const body = await cloned.text();
+				if (options.generateETags && !NULL_BODY_STATUS.has(response.status) && options.shouldGenerateETag && options.shouldGenerateETag(ctx, response)) {
+					// Read a clone of the body for ETag generation, as far as the size limit
+					const body = await readBody(response.clone(), options.maxETagBodySize);
 
 					// Only generate ETag if body is within size limit
-					if (body.length <= options.maxETagBodySize) {
+					if (body !== null) {
 						const etag = await generateETag(body, options.hashAlgorithm);
 
 						// Create new response with ETag header
@@ -994,8 +1157,8 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 							headers,
 						});
 
-						// Cache the response with ETag
-						storeCachedResponse(cacheKey, responseWithEtag).catch(() => {
+						// Cache the response with ETag, with the body that was just read
+						storeCachedResponse(ctx, cacheKey, responseWithEtag, undefined, body).catch(() => {
 							// Ignore storage errors
 						});
 
@@ -1004,7 +1167,7 @@ export function cache<T extends Record<string, unknown> = Record<string, unknown
 				}
 
 				// Cache the original response without ETag generation
-				storeCachedResponse(cacheKey, response.clone()).catch(() => {
+				storeCachedResponse(ctx, cacheKey, response.clone()).catch(() => {
 					// Ignore storage errors
 				});
 			}

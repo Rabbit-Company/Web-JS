@@ -9,14 +9,30 @@ describe("CORS Middleware", () => {
 		app = new Web();
 	});
 
-	it("should NOT set CORS headers when no Origin header is present", async () => {
-		app.use(cors());
+	it("should allow every origin on requests without an Origin header too, so caches can store the response", async () => {
+		app.use(cors({ exposeHeaders: ["X-Total"] }));
 		app.get("/", (ctx) => ctx.text("OK"));
 
 		const req = new Request("http://localhost/");
 		const res = await app.handle(req);
 
+		expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+		expect(res.headers.get("Access-Control-Expose-Headers")).toBe("X-Total");
+		expect(res.headers.get("Vary")).toBeNull();
+	});
+
+	it("should NOT allow an origin, but vary by it, when a list of origins gets no Origin header", async () => {
+		app.use(cors({ origin: ["https://example.com"], credentials: true }));
+		app.get("/", (ctx) => ctx.text("OK"));
+
+		const res = await app.handle(new Request("http://localhost/"));
 		expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
+		expect(res.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+		expect(res.headers.get("Vary")).toBe("Origin");
+
+		const refused = await app.handle(new Request("http://localhost/", { headers: { Origin: "https://evil.example" } }));
+		expect(refused.headers.get("Access-Control-Allow-Origin")).toBeNull();
+		expect(refused.headers.get("Vary")).toBe("Origin");
 	});
 
 	it("should set wildcard origin when Origin is present and credentials are disabled", async () => {

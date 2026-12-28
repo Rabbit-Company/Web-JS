@@ -140,6 +140,8 @@ const routeId = app.addRoute("GET", "/temp", handler);
 app.removeRoute(routeId);
 ```
 
+A path is matched the same way however it is spelled: empty segments are dropped (`//users/1/`), `.` and `..` segments are resolved, and percent-encoded segments are decoded, so `/users/%6De` reaches the route `/users/me`. Parameter values are decoded too. The value of a wildcard, `ctx.params["*"]`, is passed on as it was sent, so decode and check it before you use it as a file path.
+
 ### 🔌 WebSocket Support
 
 ```js
@@ -200,6 +202,8 @@ app.get("/room/:roomId", (ctx) => {
 
 Middleware runs for WebSocket upgrades just like for HTTP requests, so the same `bearerAuth`, `rateLimit` or `ipRestriction` that protects your routes also protects your WebSocket endpoints. The connection is only upgraded when every matching middleware calls `next()`. A middleware that responds instead (for example with `401`), or throws, refuses the upgrade.
 
+The route's own handlers run too, so `app.get("/ws", bearerAuth({ ... }), handler)` is protected as well. The last handler refuses the upgrade by returning an error status (`400` or higher, except `426 Upgrade Required`). Paths without a route are also upgraded when no middleware refuses, so protect them with middleware such as `app.use("/*", ...)`.
+
 ```js
 // Only authenticated clients can open /ws connections
 app.use("/ws/*", bearerAuth({ validate: (token) => token === process.env.WS_TOKEN }));
@@ -258,6 +262,8 @@ app.clear();
 ### 🧩 Middleware ([`@rabbit-company/web-middleware`](https://www.npmjs.com/package/@rabbit-company/web-middleware))
 
 Always return the result of `next()` (or the response you built from it). A middleware that only does `await next()` hands `undefined` to every middleware registered before it, so they cannot read or change the response.
+
+Middleware also runs for requests that match no route, so authentication, IP rules, rate limits and logging cover unknown paths and whatever your `onNotFound` handler serves. That handler (or the default `404 Not Found`) answers at the end of the chain.
 
 ```js
 // Global middleware (chainable)

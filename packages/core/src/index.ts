@@ -66,6 +66,9 @@ class TrieNode<T extends Record<string, unknown> = Record<string, unknown>, B ex
 	constructor(public segment?: string) {}
 }
 
+/** Statuses of responses that can't have a body. Node.js and Deno refuse to create one with a body, even an empty one */
+const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
+
 /** Frozen empty object used as default params to avoid object allocation */
 const EMPTY_PARAMS = Object.freeze({});
 
@@ -85,8 +88,11 @@ function decodeSegment(segment: string): string {
 	}
 }
 
-/** Host header values accepted by the Node.js adapter: a host name or IP address with an optional port */
-const NODE_HOST = /^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
+/** Finds "." and ".." path segments, also when percent-encoded, in a path with its optional query */
+const DOT_SEGMENT = /^[^?#]*[\\/](?:\.|%2e){1,2}(?:[\\/?#]|$)/i;
+
+/** Host header values accepted by the Node.js and Deno adapters: a host name or IP address with an optional port */
+const HOST = /^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
 
 /**
  * Turns a Node.js request target into a path with its query.
@@ -172,6 +178,71 @@ function mediaType(header: string | null): string {
 	if (!header) return "";
 	const end = header.indexOf(";");
 	return (end === -1 ? header : header.slice(0, end)).trim().toLowerCase();
+}
+
+/**
+ * Wraps a middleware or handler so that it sees its own values of parameters whose names are used more than once,
+ * both before and after it calls next().
+ *
+ * @param handler - The middleware or handler to wrap
+ * @param own - The parameter values that belong to it
+ * @returns The wrapped handler
+ */
+function withParams<T extends Record<string, unknown>, B extends Record<string, unknown>>(
+	handler: Middleware<T, B>,
+	own: Record<string, string>,
+): Middleware<T, B> {
+	return (ctx, next) => {
+		Object.assign(ctx.params, own);
+		return handler(ctx, async () => {
+			try {
+				return await next();
+			} finally {
+				Object.assign(ctx.params, own);
+			}
+		});
+	};
+}
+
+/**
+ * Copies a response body to a Node.js response only as fast as the client reads it,
+ * and stops reading the body when the client disconnects.
+ *
+ * @param body - The response body
+ * @param res - The Node.js ServerResponse
+ */
+async function writeNodeBody(body: ReadableStream<Uint8Array>, res: any): Promise<void> {
+	const reader = body.getReader();
+	let closed = false;
+	let resume: (() => void) | undefined;
+
+	const onDrain = () => resume?.();
+	const onClose = () => {
+		closed = true;
+		reader.cancel().catch(() => {});
+		resume?.();
+	};
+	res.on("drain", onDrain);
+	res.on("close", onClose);
+	if (res.destroyed) onClose();
+
+	try {
+		while (!closed) {
+			const { done, value } = await reader.read();
+			if (done || closed) break;
+			if (!res.write(value)) {
+				await new Promise<void>((resolve) => {
+					resume = resolve;
+					if (closed) resolve();
+				});
+				resume = undefined;
+			}
+		}
+	} finally {
+		res.off("drain", onDrain);
+		res.off("close", onClose);
+		reader.releaseLock();
+	}
 }
 
 /**
@@ -484,6 +555,31 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		const cached = this.urlCache.get(url);
 		if (cached) return cached;
 
+		// Where the path starts: after the scheme and host of an absolute URL. The host ends at the first "/", "?" or "#",
+		// so a Host header with one of those in it can't move the query into the path
+		let targetStart = 0;
+		if (url[0] !== "/") {
+			const protocolEnd = url.indexOf("://");
+			if (protocolEnd !== -1) {
+				targetStart = url.length;
+				for (let i = protocolEnd + 3; i < url.length; i++) {
+					const char = url[i];
+					if (char === "/" || char === "?" || char === "#") {
+						targetStart = i;
+						break;
+					}
+				}
+			}
+		}
+
+		// Deno keeps the dot segments of the request line in the URL, and so does Bun when it reports only the path
+		// (the Host header is missing or malformed). Resolve them like in any other URL, so "/public/../admin"
+		// can't reach a handler as it is
+		if (url[targetStart] === "/" && DOT_SEGMENT.test(targetStart === 0 ? url : url.slice(targetStart))) {
+			const resolved = new URL("http://localhost" + url.slice(targetStart));
+			return this.parseUrl(resolved.pathname + resolved.search);
+		}
+
 		// Fast path: simple pathname-only URLs (most common case)
 		if (url[0] === "/" && !url.includes("?") && !url.includes("#")) {
 			const result = { pathname: url, searchParams: undefined };
@@ -494,26 +590,16 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		}
 
 		// Find query string start
-		const queryStart = url.indexOf("?");
-		const hashStart = url.indexOf("#");
+		const queryStart = url.indexOf("?", targetStart);
+		const hashStart = url.indexOf("#", targetStart);
 
 		// Determine pathname end (before query or hash)
 		let pathnameEnd = url.length;
 		if (queryStart !== -1) pathnameEnd = Math.min(pathnameEnd, queryStart);
 		if (hashStart !== -1) pathnameEnd = Math.min(pathnameEnd, hashStart);
 
-		// Extract pathname
-		let pathname: string;
-		const protocolEnd = url.indexOf("://");
-		if (protocolEnd !== -1) {
-			// Absolute URL: find first '/' after protocol
-			const hostStart = protocolEnd + 3;
-			const pathStart = url.indexOf("/", hostStart);
-			pathname = pathStart !== -1 ? url.slice(pathStart, pathnameEnd) : "/";
-		} else {
-			// Relative URL: use from start to pathname end
-			pathname = url.slice(0, pathnameEnd) || "/";
-		}
+		// Extract pathname: from the end of the host of an absolute URL, or the start of a relative one
+		const pathname = (targetStart === 0 || url[targetStart] === "/" ? url.slice(targetStart, pathnameEnd) : "") || "/";
 
 		// Extract and parse search params only if present
 		let searchParams: URLSearchParams | undefined;
@@ -927,11 +1013,9 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		const cached = this.routeMatchCache.get(cacheKey);
 		if (cached !== undefined) return cached;
 
+		// Any token is a valid method name for some runtimes, also "constructor", so only the tree's own entries count
+		if (!Object.hasOwn(this.roots, method)) return null;
 		const root = this.roots[method];
-		if (!root) {
-			this.routeMatchCache.set(cacheKey, null);
-			return null;
-		}
 
 		const segments = this.getPathSegments(path);
 		if (segments.length === 0) {
@@ -960,8 +1044,9 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 				fallback = { target: node.wildcardChild, valueCount: values.length, index: i };
 			}
 
-			// Try static child first (most common case)
-			const staticChild = node.children.get(segment!);
+			// Try static child first (most common case). A percent-encoded spelling names the same segment,
+			// so "/files/%73ecret" is the route "/files/secret" and not a value for "/files/:name"
+			const staticChild = node.children.get(segment!) ?? (segment!.includes("%") ? node.children.get(decodeSegment(segment!)) : undefined);
 			if (staticChild) {
 				node = staticChild;
 				i++;
@@ -1074,7 +1159,10 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			return true;
 		});
 
-		this.methodMiddlewareCache.set(method, result);
+		// Some runtimes accept any token as a method, so only the known ones are remembered
+		if (Object.hasOwn(this.roots, method)) {
+			this.methodMiddlewareCache.set(method, result);
+		}
 		return result;
 	}
 
@@ -1128,34 +1216,35 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	 */
 	route(prefix: string, subApp: this): this {
 		const baseSegments = this.getPathSegments(prefix);
+		// Matched like a route, so parameters and wildcards in the prefix also work for the sub-app's middleware
+		const matchPrefix = createPathMatcherSegments([...baseSegments, "*"]);
+		const wildcardPrefix = baseSegments.includes("*");
 
 		for (const mw of subApp.middlewares) {
 			const originalMatch = mw.match;
 			const prefixedMatch = (url: string): MatchResult => {
 				const urlSegments = this.getPathSegments(url);
+				const base = matchPrefix(urlSegments);
+				if (!base.matched) return base;
 
-				if (urlSegments.length < baseSegments.length) {
-					return { matched: false, params: {} };
-				}
+				// Routes ignore everything after a wildcard, so the middleware covers all of it too
+				if (wildcardPrefix) return base;
 
-				for (let i = 0; i < baseSegments.length; i++) {
-					if (baseSegments[i] !== urlSegments[i]) {
-						return { matched: false, params: {} };
-					}
-				}
+				const result = originalMatch("/" + urlSegments.slice(baseSegments.length).join("/"));
+				if (!result.matched) return result;
 
-				const subSegments = urlSegments.slice(baseSegments.length);
-				const subPath = "/" + subSegments.join("/");
-
-				return originalMatch(subPath);
+				delete base.params["*"];
+				return { matched: true, params: { ...base.params, ...result.params } };
 			};
 
+			// Joined with a slash like route paths, so "admin/*" under "/api" is "/api/admin/*" and not "/apiadmin/*"
+			const path = mw.path === undefined ? prefix : joinPaths(prefix, mw.path);
 			this.middlewares.push({
 				...mw,
 				id: this.generateId(), // Generate new ID for the parent app
 				match: prefixedMatch,
-				path: prefix + (mw.path ?? ""),
-				pathPrefix: getStaticPrefix(prefix + (mw.path ?? "")),
+				path,
+				pathPrefix: getStaticPrefix(path),
 			});
 		}
 
@@ -1370,6 +1459,104 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	}
 
 	/**
+	 * Collects the middleware that applies to a path, in registration order, followed by the route's own handlers.
+	 *
+	 * @param method - The HTTP method
+	 * @param path - The request pathname
+	 * @param routeParams - Parameters of the matched route
+	 * @param handlers - Handlers of the matched route
+	 * @returns The chain to run and the parameters for its context
+	 * @private
+	 */
+	private buildChain(
+		method: Method,
+		path: string,
+		routeParams: Record<string, string>,
+		handlers: Middleware<T, B>[],
+	): { chain: Middleware<T, B>[]; params: Record<string, string> } {
+		const chain: Middleware<T, B>[] = [];
+		const ownParams: Record<string, string>[] = [];
+		const prefixCheckPath = this.getPrefixCheckPath(path);
+		// The decoded spelling of the path, worked out only when a middleware does not match the path as it was sent
+		let decodedPath: string | null | undefined = path.includes("%") ? null : undefined;
+
+		let params = routeParams;
+		let conflicts: Set<string> | undefined;
+
+		for (const mw of this.getMethodMiddlewares(method)) {
+			// Skip expensive match() call if path doesn't start with middleware's static prefix
+			let result = !mw.pathPrefix || prefixCheckPath.startsWith(mw.pathPrefix) ? mw.match(path) : undefined;
+
+			// "/users/%61dmin" reaches "/users/:name" as "admin", so it must not avoid the middleware of "/users/admin"
+			if (!result?.matched && decodedPath !== undefined) {
+				decodedPath ??= this.getPrefixCheckPath("/" + this.getPathSegments(path).map(decodeSegment).join("/"));
+				if (!mw.pathPrefix || decodedPath.startsWith(mw.pathPrefix)) {
+					result = mw.match(decodedPath);
+				}
+			}
+			if (!result?.matched) continue;
+
+			for (const name in result.params) {
+				const value = result.params[name]!;
+				if (params === routeParams) params = { ...routeParams };
+				if (params[name] !== undefined && params[name] !== value) (conflicts ??= new Set()).add(name);
+				params[name] = value;
+			}
+
+			chain.push(mw.handler);
+			ownParams.push(result.params);
+		}
+
+		chain.push(...handlers);
+
+		if (conflicts) {
+			// The same name has different values, such as ":id" in middleware for "/orgs/:id/*" and in the route
+			// "/orgs/:orgId/users/:id". Everyone gets the value from their own path
+			for (let i = 0; i < chain.length; i++) {
+				const own: Record<string, string> = {};
+				for (const name of conflicts) {
+					const value = ownParams[i]?.[name] ?? routeParams[name];
+					if (value !== undefined) own[name] = value;
+				}
+				chain[i] = withParams(chain[i]!, own);
+			}
+		}
+
+		return { chain, params };
+	}
+
+	/**
+	 * Runs middleware and handlers one after another. Each one only runs when the one before it calls next().
+	 *
+	 * @param chain - The middleware and handlers to run
+	 * @param ctx - The request context
+	 * @returns The response, or undefined when nothing returned one
+	 * @private
+	 */
+	private async runChain(chain: Middleware<T, B>[], ctx: Context<T, B>): Promise<Response | undefined> {
+		let currentIndex = 0;
+		let response: Response | undefined;
+
+		const dispatch = async (): Promise<Response | void> => {
+			if (currentIndex >= chain.length) {
+				return;
+			}
+
+			const result = await chain[currentIndex++]!(ctx, dispatch);
+
+			// Store the response if one was returned
+			if (result instanceof Response) {
+				response = result;
+			}
+
+			return result;
+		};
+
+		await dispatch();
+		return response;
+	}
+
+	/**
 	 * Creates a context object for the current request with helper methods.
 	 *
 	 * @param req - The incoming Request object
@@ -1399,7 +1586,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			params,
 			route,
 			state,
-			env: {} as B,
+			env: env ?? ({} as B),
 			clientIp,
 			header: (name: string, value: string) => {
 				responseHeaders.set(name, value);
@@ -1432,7 +1619,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 						allHeaders.set(name, value);
 					});
 				}
-				return new Response(JSON.stringify(data), {
+				return new Response(NULL_BODY_STATUS.has(status) ? null : JSON.stringify(data), {
 					status,
 					headers: allHeaders,
 				});
@@ -1445,7 +1632,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 						allHeaders.set(name, value);
 					});
 				}
-				return new Response(data, {
+				return new Response(NULL_BODY_STATUS.has(status) ? null : data, {
 					status,
 					headers: allHeaders,
 				});
@@ -1458,7 +1645,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 						allHeaders.set(name, value);
 					});
 				}
-				return new Response(html, {
+				return new Response(NULL_BODY_STATUS.has(status) ? null : html, {
 					status,
 					headers: allHeaders,
 				});
@@ -1473,10 +1660,15 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	 * Creates a 404 Not Found response using the custom handler if set.
 	 * @private
 	 */
-	private async createNotFoundResponse(req: Request, parsedUrl: { pathname: string; searchParams?: URLSearchParams }, clientIp?: string): Promise<Response> {
+	private async createNotFoundResponse(
+		req: Request,
+		parsedUrl: { pathname: string; searchParams?: URLSearchParams },
+		clientIp?: string,
+		env?: B,
+	): Promise<Response> {
 		if (this.notFoundHandler) {
 			// Create a minimal context for the 404 handler
-			const ctx = this.createContext(req, EMPTY_PARAMS, parsedUrl, clientIp);
+			const ctx = this.createContext(req, EMPTY_PARAMS, parsedUrl, clientIp, env);
 			return this.notFoundHandler(ctx);
 		}
 		return new Response("Not Found", { status: 404 });
@@ -1485,8 +1677,8 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	/**
 	 * Main request handler that processes incoming requests through the middleware chain and route handlers.
 	 * This method implements several optimization paths for different scenarios:
-	 * - Ultra-fast path: no middleware, no parameters, single handler
-	 * - Fast path: no middleware, might have parameters
+	 * - Ultra-fast path: no middleware, single handler
+	 * - Fast path: no middleware, several handlers
 	 * - Full path: includes middleware processing
 	 *
 	 * @param req - The incoming Request object
@@ -1506,173 +1698,8 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	 * });
 	 * ```
 	 */
-	async handle(req: Request): Promise<Response> {
-		const method = req.method as Method;
-		const parsedUrl = this.parseUrl(req.url);
-		const path = parsedUrl.pathname;
-
-		let activeCtx: Context<T, B> | undefined;
-		try {
-			// Match route first
-			const matched = this.match(method, path);
-			if (!matched) {
-				return this.createNotFoundResponse(req, parsedUrl);
-			}
-
-			// Ultra-fast path: no middlewares, no parameters, single handler
-			if (this.middlewares.length === 0 && matched.params === EMPTY_PARAMS && matched.handlers?.length === 1) {
-				const ctx = this.createContext(req, EMPTY_PARAMS, parsedUrl, undefined, undefined, matched.route);
-				activeCtx = ctx;
-				const result = await matched.handlers[0](ctx, async () => {});
-				return result instanceof Response ? result : new Response("No response returned by handler", { status: 500 });
-			}
-
-			// Fast path: no middlewares, might have parameters
-			if (this.middlewares.length === 0) {
-				const ctx = this.createContext(req, matched.params, parsedUrl, undefined, undefined, matched.route);
-				activeCtx = ctx;
-
-				// Optimized handler execution without allocation
-				const handlers = matched.handlers;
-				if (handlers) {
-					for (let i = 0; i < handlers.length; i++) {
-						const result = await handlers[i](ctx, async () => {});
-						if (result instanceof Response) {
-							return result;
-						}
-					}
-				}
-
-				return new Response("No response returned by handler", { status: 500 });
-			}
-
-			// Full path with middleware processing
-			const methodMiddlewares = this.getMethodMiddlewares(method);
-			const prefixCheckPath = this.getPrefixCheckPath(path);
-			let finalParams = matched.params;
-
-			// Pre-allocate middleware array with estimated size
-			const middlewares: Middleware<T, B>[] = new Array(methodMiddlewares.length);
-			let middlewareCount = 0;
-
-			// Only process middlewares if there are any
-			if (methodMiddlewares.length > 0) {
-				// Pre-filter middlewares by path prefix before expensive matching
-				for (let i = 0; i < methodMiddlewares.length; i++) {
-					const mw = methodMiddlewares[i];
-
-					// Skip expensive match() call if path doesn't start with middleware's static prefix
-					if (mw.pathPrefix && !prefixCheckPath.startsWith(mw.pathPrefix)) {
-						continue;
-					}
-
-					const matchResult = mw.match(path);
-					if (matchResult.matched) {
-						// Only create new params object if we have parameters to merge
-						if (Object.keys(matchResult.params).length > 0) {
-							if (finalParams === EMPTY_PARAMS) {
-								finalParams = { ...matchResult.params };
-							} else {
-								finalParams = { ...finalParams, ...matchResult.params };
-							}
-						}
-						middlewares[middlewareCount++] = mw.handler;
-					}
-				}
-			}
-
-			// Create context once
-			const ctx = this.createContext(req, finalParams, parsedUrl, undefined, undefined, matched.route);
-			activeCtx = ctx;
-
-			// Execute middleware and handlers
-			const handlers = matched.handlers;
-
-			// Build the complete middleware chain
-			const allMiddleware: Middleware<T, B>[] = [];
-
-			// Add middlewares first
-			for (let i = 0; i < middlewareCount; i++) {
-				allMiddleware.push(middlewares[i]);
-			}
-
-			// Add route handlers
-			if (handlers) {
-				allMiddleware.push(...handlers);
-			}
-
-			// If there are no handlers at all (neither middleware nor route handlers)
-			if (allMiddleware.length === 0) {
-				return this.createNotFoundResponse(req, parsedUrl);
-			}
-
-			// Create the composed middleware chain
-			let currentIndex = 0;
-			let response: any = undefined;
-
-			const dispatch = async (): Promise<Response | void> => {
-				if (currentIndex >= allMiddleware.length) {
-					return;
-				}
-
-				const middleware = allMiddleware[currentIndex++];
-				const result = await middleware(ctx, dispatch);
-
-				// Store the response if one was returned
-				if (result instanceof Response) {
-					response = result;
-				}
-
-				return result;
-			};
-
-			// Start the middleware chain
-			await dispatch();
-
-			if (response instanceof Response) {
-				return response;
-			}
-
-			// If no response was returned, check if we had actual route handlers
-			// If we only had middleware (no route handlers), this is a 404
-			if (!handlers || handlers.length === 0) {
-				return this.createNotFoundResponse(req, parsedUrl);
-			}
-
-			// If we had route handlers but they didn't return a response, that's a 500
-			return new Response("No response returned by handler", { status: 500 });
-		} catch (err) {
-			if (this.errorHandler) {
-				// We need to create a minimal context for error handling
-				const errorCtx: Context<T, B> = {
-					req,
-					params: EMPTY_PARAMS,
-					state: activeCtx?.state ?? ({} as T),
-					env: {} as B,
-					clientIp: activeCtx?.clientIp,
-					// Minimal implementations for error handling
-					text: (data, status = 500) => new Response(data, { status }),
-					json: (data, status = 500) =>
-						new Response(JSON.stringify(data), {
-							status,
-							headers: new Headers({ "Content-Type": "application/json" }),
-						}),
-					html: (html, status = 500) =>
-						new Response(html, {
-							status,
-							headers: new Headers({ "Content-Type": "text/html; charset=utf-8" }),
-						}),
-					query: queryReader(parsedUrl.searchParams),
-					body: async () => ({}) as any,
-					header: () => {},
-					set: () => {},
-					get: () => undefined as any,
-					redirect: () => new Response(null, { status: 302 }),
-				};
-				return this.runErrorHandler(this.errorHandler, err as Error, errorCtx);
-			}
-			return new Response("Internal Server Error", { status: 500 });
-		}
+	handle(req: Request): Promise<Response> {
+		return this.handleWithIp(req);
 	}
 
 	/**
@@ -1694,132 +1721,48 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		try {
 			// Match route first
 			const matched = this.match(method, path);
-			if (!matched) {
-				return this.createNotFoundResponse(req, parsedUrl, clientIp);
+			if (!matched && this.middlewares.length === 0) {
+				return await this.createNotFoundResponse(req, parsedUrl, clientIp, env);
 			}
 
-			// Ultra-fast path: no middlewares, no parameters, single handler
-			if (this.middlewares.length === 0 && matched.params === EMPTY_PARAMS && matched.handlers?.length === 1) {
-				const ctx = this.createContext(req, EMPTY_PARAMS, parsedUrl, clientIp, env, matched.route);
+			// Ultra-fast path: no middlewares, single handler
+			if (matched && this.middlewares.length === 0 && matched.handlers?.length === 1) {
+				const ctx = this.createContext(req, matched.params, parsedUrl, clientIp, env, matched.route);
 				activeCtx = ctx;
 				const result = await matched.handlers[0](ctx, async () => {});
 				return result instanceof Response ? result : new Response("No response returned by handler", { status: 500 });
 			}
 
-			// Fast path: no middlewares, might have parameters
-			if (this.middlewares.length === 0) {
+			// Fast path: no middlewares, several handlers
+			if (matched && this.middlewares.length === 0) {
 				const ctx = this.createContext(req, matched.params, parsedUrl, clientIp, env, matched.route);
 				activeCtx = ctx;
 
-				// Optimized handler execution without allocation
-				const handlers = matched.handlers;
-				if (handlers) {
-					for (let i = 0; i < handlers.length; i++) {
-						const result = await handlers[i](ctx, async () => {});
-						if (result instanceof Response) {
-							return result;
-						}
-					}
-				}
-
-				return new Response("No response returned by handler", { status: 500 });
+				const response = await this.runChain(matched.handlers ?? [], ctx);
+				return response ?? new Response("No response returned by handler", { status: 500 });
 			}
 
 			// Full path with middleware processing
-			const methodMiddlewares = this.getMethodMiddlewares(method);
-			const prefixCheckPath = this.getPrefixCheckPath(path);
-			let finalParams = matched.params;
+			const handlers = matched?.handlers ?? [];
+			const { chain, params } = this.buildChain(method, path, matched?.params ?? EMPTY_PARAMS, handlers);
 
-			// Pre-allocate middleware array with estimated size
-			const middlewares: Middleware<T, B>[] = new Array(methodMiddlewares.length);
-			let middlewareCount = 0;
-
-			// Only process middlewares if there are any
-			if (methodMiddlewares.length > 0) {
-				// Pre-filter middlewares by path prefix before expensive matching
-				for (let i = 0; i < methodMiddlewares.length; i++) {
-					const mw = methodMiddlewares[i];
-
-					// Skip expensive match() call if path doesn't start with middleware's static prefix
-					if (mw.pathPrefix && !prefixCheckPath.startsWith(mw.pathPrefix)) {
-						continue;
-					}
-
-					const matchResult = mw.match(path);
-					if (matchResult.matched) {
-						// Only create new params object if we have parameters to merge
-						if (Object.keys(matchResult.params).length > 0) {
-							if (finalParams === EMPTY_PARAMS) {
-								finalParams = { ...matchResult.params };
-							} else {
-								finalParams = { ...finalParams, ...matchResult.params };
-							}
-						}
-						middlewares[middlewareCount++] = mw.handler;
-					}
-				}
+			// If there are no handlers at all (neither middleware nor route handlers)
+			if (chain.length === 0) {
+				return await this.createNotFoundResponse(req, parsedUrl, clientIp, env);
 			}
 
 			// Create context once
-			const ctx = this.createContext(req, finalParams, parsedUrl, clientIp, env, matched.route);
+			const ctx = this.createContext(req, params, parsedUrl, clientIp, env, matched?.route);
 			activeCtx = ctx;
 
-			// Execute middleware and handlers
-			const handlers = matched.handlers;
-
-			// Build the complete middleware chain
-			const allMiddleware: Middleware<T, B>[] = [];
-
-			// Add middlewares first
-			for (let i = 0; i < middlewareCount; i++) {
-				allMiddleware.push(middlewares[i]);
+			// Without a route, the middleware of the path still run, so authentication, IP rules, rate limits and
+			// logging also cover what the not found handler serves. That handler answers at the end of the chain
+			if (handlers.length === 0) {
+				chain.push((ctx) => (this.notFoundHandler ? this.notFoundHandler(ctx) : new Response("Not Found", { status: 404 })));
 			}
 
-			// Add route handlers
-			if (handlers) {
-				allMiddleware.push(...handlers);
-			}
-
-			// If there are no handlers at all (neither middleware nor route handlers)
-			if (allMiddleware.length === 0) {
-				return this.createNotFoundResponse(req, parsedUrl, clientIp);
-			}
-
-			// Create the composed middleware chain
-			let currentIndex = 0;
-			let response: any = undefined;
-
-			const dispatch = async (): Promise<Response | void> => {
-				if (currentIndex >= allMiddleware.length) {
-					return;
-				}
-
-				const middleware = allMiddleware[currentIndex++];
-				const result = await middleware(ctx, dispatch);
-
-				// Store the response if one was returned
-				if (result instanceof Response) {
-					response = result;
-				}
-
-				return result;
-			};
-
-			// Start the middleware chain
-			await dispatch();
-
-			if (response instanceof Response) {
-				return response;
-			}
-
-			// If no response was returned, check if we had actual route handlers
-			// If we only had middleware (no route handlers), this is a 404
-			if (!handlers || handlers.length === 0) {
-				return this.createNotFoundResponse(req, parsedUrl, clientIp);
-			}
-
-			// If we had route handlers but they didn't return a response, that's a 500
-			return new Response("No response returned by handler", { status: 500 });
+			const response = await this.runChain(chain, ctx);
+			return response ?? new Response("No response returned by handler", { status: 500 });
 		} catch (err) {
 			if (this.errorHandler) {
 				// We need to create a minimal context for error handling
@@ -1855,10 +1798,11 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	}
 
 	/**
-	 * Runs the middleware chain for a WebSocket upgrade request, like for any HTTP request.
-	 * Middleware can prepare the connection (like ipExtract setting the client IP) or refuse the
+	 * Runs the middleware and the route's own handlers for a WebSocket upgrade request, like for any HTTP request.
+	 * They can prepare the connection (like ipExtract setting the client IP) or refuse the
 	 * upgrade by returning a response instead of calling next() (authentication, rate limits, ...).
-	 * Reaching the end of the chain means the upgrade may proceed next() then resolves to a 101 response.
+	 * The route's last handler refuses it only with an error status (400 or higher, except 426 Upgrade Required).
+	 * Reaching the end of the chain means the upgrade may proceed, next() then resolves to a 101 response.
 	 *
 	 * @param req - The incoming Request object
 	 * @param directIp - The direct connection IP from Bun
@@ -1874,36 +1818,41 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 		const matched = this.match(method, path);
 		const params = matched?.params || {};
 
-		const ctx = this.createContext(req, params, parsedUrl, directIp, undefined, matched?.route);
+		// Middleware that apply to this path in registration order, then the route's own handlers
+		const { chain, params: chainParams } = this.buildChain(method, path, params, matched?.handlers ?? []);
+		const ctx = this.createContext(req, chainParams, parsedUrl, directIp, undefined, matched?.route);
 
-		// Middleware that apply to this path, in registration order
-		const chain: Middleware<T, B>[] = [];
-		const prefixCheckPath = this.getPrefixCheckPath(path);
-		for (const mw of this.getMethodMiddlewares(method)) {
-			if (mw.pathPrefix && !prefixCheckPath.startsWith(mw.pathPrefix)) {
-				continue;
-			}
-			if (mw.match(path).matched) {
-				chain.push(mw.handler);
-			}
-		}
+		// The last handler of a route answers plain HTTP requests, so for an upgrade it may return anything but an error
+		const endpoint = matched?.handlers?.length ? chain.length - 1 : chain.length;
+
+		const accept = () => new Response(null, { status: 101 });
+		const refuses = (result: unknown): result is Response => result instanceof Response && result.status >= 400 && result.status !== 426;
 
 		let reachedUpgrade = false;
+		let refusal: Response | undefined;
 		let index = 0;
 		const dispatch = async (): Promise<Response | void> => {
-			if (index >= chain.length) {
-				reachedUpgrade = true;
-				return new Response(null, { status: 101 });
+			const current = index++;
+			if (current < endpoint) return chain[current]!(ctx, dispatch);
+
+			if (current === endpoint && current < chain.length) {
+				const result = await chain[current]!(ctx, async () => accept());
+				if (refuses(result)) {
+					refusal = result;
+					return result;
+				}
 			}
-			return chain[index++](ctx, dispatch);
+			if (!refusal) reachedUpgrade = true;
+			return accept();
 		};
 
 		try {
 			const result = await dispatch();
 
-			if (!reachedUpgrade) {
-				// A middleware answered instead of passing the request on
-				return { response: result instanceof Response ? result : new Response("No response returned by middleware", { status: 500 }) };
+			// Also refused when a middleware answers with an error after next()
+			if (!reachedUpgrade || refuses(result)) {
+				const response = result instanceof Response ? result : refusal;
+				return { response: response ?? new Response("No response returned by middleware", { status: 500 }) };
 			}
 		} catch (err) {
 			// Refuse the upgrade rather than skip a failing middleware (it may be the one doing authentication)
@@ -1982,6 +1931,13 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 	 * ```
 	 */
 	async handleDeno(req: Request, info: unknown): Promise<Response> {
+		// Deno builds the request URL from the Host header as it was sent. With a "/" or "?" in it,
+		// the URL would name another path than the request line that a proxy in front has checked
+		const host = req.headers.get("host");
+		if (host && !HOST.test(host)) {
+			return new Response("Bad Request", { status: 400 });
+		}
+
 		// Extract client IP from Deno's ServeHandlerInfo
 		const clientIp = (info as any)?.remoteAddr?.hostname;
 		return this.handleWithIp(req, clientIp);
@@ -2033,7 +1989,7 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 			const clientIp: string | undefined = req.socket?.remoteAddress;
 
 			const protocol = req.socket?.encrypted ? "https" : "http";
-			const host = typeof req.headers.host === "string" && NODE_HOST.test(req.headers.host) ? req.headers.host : "localhost";
+			const host = typeof req.headers.host === "string" && HOST.test(req.headers.host) ? req.headers.host : "localhost";
 			const url = `${protocol}://${host}${nodeRequestTarget(req.url)}`;
 
 			const headers = new Headers();
@@ -2072,18 +2028,8 @@ export class Web<T extends Record<string, unknown> = Record<string, unknown>, B 
 
 			res.writeHead(response.status, responseHeaders);
 
-			// Stream the response body
 			if (response.body) {
-				const reader = response.body.getReader();
-				try {
-					while (true) {
-						const { done, value } = await reader.read();
-						if (done) break;
-						res.write(value);
-					}
-				} finally {
-					reader.releaseLock();
-				}
+				await writeNodeBody(response.body, res);
 			}
 
 			res.end();

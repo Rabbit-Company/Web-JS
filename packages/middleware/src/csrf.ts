@@ -4,6 +4,7 @@
  * @module
  */
 import type { Context, Middleware } from "@rabbit-company/web";
+import { parseRequestUrl } from "./internal/url.ts";
 
 /**
  * Options for the CSRF middleware.
@@ -70,7 +71,10 @@ export function csrf<T extends Record<string, unknown> = Record<string, unknown>
 	const check = typeof origin === "function" ? origin : undefined;
 
 	return async (ctx: Context<T, B>, next) => {
-		if (safeMethods.has(ctx.req.method.toUpperCase())) return next();
+		// Browsers send cookies with WebSocket handshakes to other sites and don't apply CORS to them,
+		// so an upgrade is checked although it is a GET request
+		const isUpgrade = ctx.req.headers.get("upgrade")?.toLowerCase() === "websocket";
+		if (!isUpgrade && safeMethods.has(ctx.req.method.toUpperCase())) return next();
 		if (skip && (await skip(ctx))) return next();
 
 		const site = ctx.req.headers.get("sec-fetch-site")?.toLowerCase();
@@ -85,6 +89,9 @@ export function csrf<T extends Record<string, unknown> = Record<string, unknown>
 		const normalized = normalizeOrigin(requestOrigin);
 		if (normalized !== null) {
 			if (normalized === normalizeOrigin(ctx.req.url) || allowed.has(normalized)) return next();
+			// Some browsers leave Sec-Fetch-Site out of WebSocket handshakes. Only the host is compared then, because
+			// the scheme differs when a proxy in front of the app handles TLS
+			if (isUpgrade && site === undefined && new URL(normalized).host === parseRequestUrl(ctx.req.url).host) return next();
 			if (check && (await check(normalized, ctx))) return next();
 		}
 

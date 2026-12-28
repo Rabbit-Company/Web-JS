@@ -2,6 +2,8 @@ import type { Context, Middleware } from "@rabbit-company/web";
 // Re-exported for compatibility with earlier releases; prefer importing these from "@rabbit-company/web"
 export type { Context, Middleware, Next } from "@rabbit-company/web";
 import { RateLimiter, Algorithm } from "@rabbit-company/rate-limiter";
+import { clientNetwork } from "./internal/ip.ts";
+import { normalizePath, parseRequestUrl } from "./internal/url.ts";
 import type { RateLimitConfig, RateLimitResult } from "@rabbit-company/rate-limiter";
 
 /**
@@ -115,7 +117,7 @@ export interface RateLimitOptions<T extends Record<string, unknown>, B extends R
 	 * @param ctx - Request context
 	 * @returns Unique identifier string
 	 *
-	 * @default Uses client IP address
+	 * @default Uses the client IP address, and the /64 network for IPv6 clients
 	 *
 	 * @example
 	 * ```typescript
@@ -133,7 +135,8 @@ export interface RateLimitOptions<T extends Record<string, unknown>, B extends R
 	 * @param ctx - Request context
 	 * @returns Endpoint identifier string
 	 *
-	 * @default Combines HTTP method and pathname
+	 * @default Combines the HTTP method and the matched route pattern, so `/verify/1` and `/verify/2` share the
+	 * limit of `/verify/:code`
 	 *
 	 * @example
 	 * ```typescript
@@ -412,51 +415,31 @@ export function rateLimit<T extends Record<string, unknown> = Record<string, unk
  * @internal
  */
 function defaultKeyGenerator<T extends Record<string, unknown>, B extends Record<string, unknown>>(ctx: Context<T, B>): string {
-	return ctx.clientIp || "unknown";
+	return ctx.clientIp ? clientNetwork(ctx.clientIp) : "unknown";
 }
 
 /**
  * Default endpoint generator that creates a unique identifier by combining
- * HTTP method and URL pathname.
+ * HTTP method and the matched route pattern. Requests that match no route share one endpoint per method,
+ * so a client can't get a new limit, and a new entry in memory, with every path it makes up.
  *
  * @template T - Context state type
  * @param ctx - The request context
- * @returns Endpoint identifier in format "METHOD:pathname"
+ * @returns Endpoint identifier in format "METHOD:route"
  *
  * @example
  * ```typescript
  * // GET /api/users -> "GET:/api/users"
- * // POST /api/users/123 -> "POST:/api/users/123"
+ * // POST /api/users/123 -> "POST:/api/users/:id"
+ * // GET /no/such/path -> "GET:(no route)"
  * ```
  *
  * @internal
  */
 function defaultEndpointGenerator<T extends Record<string, unknown>, B extends Record<string, unknown>>(ctx: Context<T, B>): string {
-	let pathname: string;
-	try {
-		pathname = new URL(ctx.req.url).pathname;
-	} catch {
-		pathname = ctx.req.url;
-	}
-	return `${ctx.req.method}:${normalizePath(pathname)}`;
-}
-
-/**
- * Normalizes a path the way the router reads it, so "/login/", "//login" and "/%6Cogin" share one limit with "/login".
- *
- * @param pathname - The request path
- * @returns The path without empty segments and with each segment percent-decoded
- *
- * @internal
- */
-function normalizePath(pathname: string): string {
-	const segments = pathname.split("/").filter(Boolean);
-	for (let i = 0; i < segments.length; i++) {
-		try {
-			segments[i] = decodeURIComponent(segments[i]!);
-		} catch {}
-	}
-	return "/" + segments.join("/");
+	// A context without the route property comes from a core that does not report routes
+	const route = "route" in ctx ? (ctx.route ?? "(no route)") : normalizePath(parseRequestUrl(ctx.req.url).pathname);
+	return `${ctx.req.method}:${route}`;
 }
 
 /**
@@ -647,7 +630,7 @@ export function createKeyGenerator<T extends Record<string, unknown>, B extends 
 
 	return (ctx: Context<T, B>): string => {
 		if (custom) return custom(ctx) || "unknown";
-		return ctx.clientIp || "unknown";
+		return defaultKeyGenerator(ctx);
 	};
 }
 

@@ -276,14 +276,35 @@ interface ProcessedIp {
 }
 
 /**
+ * Checks an entry of the IP list. An invalid one never matches, which would silently let a blacklisted range in.
+ *
+ * @param entry - An IP address or CIDR range
+ * @returns Whether the entry can match any address
+ */
+function isValidEntry(entry: string): boolean {
+	const [address = "", prefix] = entry.split("/");
+	const ip = normalizeIp(address);
+	const maxPrefix = isIpv4(ip) ? 32 : isIpv6(ip) ? 128 : -1;
+	if (prefix === undefined) return maxPrefix !== -1;
+
+	const prefixLength = parseInt(prefix, 10);
+	return prefixLength >= 0 && prefixLength <= maxPrefix;
+}
+
+/**
  * Process IP list for efficient lookup
  * @param ips - List of IP addresses or CIDR ranges
  * @returns Processed IP list
  * @internal
  */
 function processIpList(ips: string[]): ProcessedIp[] {
-	return ips.map((ip: string): ProcessedIp => {
+	return ips.flatMap((ip: string): ProcessedIp[] => {
 		const trimmed = ip.trim();
+		// Left in the list, a mistyped range could match addresses it was never meant for ("10.0.0/8" matched "::1")
+		if (!isValidEntry(trimmed)) {
+			console.warn(`[ipRestriction] Ignoring "${trimmed}", which is not a valid IP address or CIDR range`);
+			return [];
+		}
 
 		if (trimmed.includes("/")) {
 			// CIDR notation
@@ -291,21 +312,25 @@ function processIpList(ips: string[]): ProcessedIp[] {
 			const prefixLength = parseInt(prefix, 10);
 			const version: 4 | 6 = isIpv4(network) ? 4 : 6;
 
-			return {
-				type: "cidr",
-				value: trimmed,
-				cidr: {
-					network: normalizeIp(network),
-					prefixLength,
-					version,
+			return [
+				{
+					type: "cidr",
+					value: trimmed,
+					cidr: {
+						network: normalizeIp(network),
+						prefixLength,
+						version,
+					},
 				},
-			};
+			];
 		} else {
 			// Single IP
-			return {
-				type: "single",
-				value: comparisonKey(unwrapMappedIpv4(normalizeIp(trimmed))),
-			};
+			return [
+				{
+					type: "single",
+					value: comparisonKey(unwrapMappedIpv4(normalizeIp(trimmed))),
+				},
+			];
 		}
 	});
 }
